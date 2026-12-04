@@ -177,15 +177,9 @@ async function wallpaperResponse(request, env) {
   assertBinding(env.WALLPAPER_BUCKET, "WALLPAPER_BUCKET");
   const url = new URL(request.url);
   const scene = await completeScene(parseClientScene(url), url, env);
-  scene.period = wallpaperPeriod(scene);
-  const objectKey = buildWallpaperKey(scene, "png");
-  const cached = await env.WALLPAPER_BUCKET.get(objectKey);
-
-  if (cached) return wallpaperJson(url, scene, objectKey, true);
-  if (scene.festival !== "none") {
-    const baseScene = { ...scene, festival: "none" };
-    const baseKey = buildWallpaperKey(baseScene, "png");
-    if (await env.WALLPAPER_BUCKET.get(baseKey)) return wallpaperJson(url, baseScene, baseKey, true);
+  for (const candidate of wallpaperCandidates(scene)) {
+    const objectKey = buildWallpaperKey(candidate, "png");
+    if (await env.WALLPAPER_BUCKET.get(objectKey)) return wallpaperJson(url, candidate, objectKey, true);
   }
   if (scene.style !== "knitted" || scene.character !== "person") {
     const legacyWeather = {
@@ -343,16 +337,28 @@ function buildWallpaperKey(scene, extension = "png") {
     scene.festival,
     scene.city,
     scene.character,
-    wallpaperPeriod(scene),
+    scene.period,
     scene.weather
   ].map(filenamePart).join("_");
   return `wallpaper/${filenamePart(scene.style)}/${filenamePart(scene.character)}/${fileName}.${filenamePart(extension)}`;
 }
 
-function wallpaperPeriod(scene) {
-  // The knitted-person collection has time variants only for sun-visible weather.
-  return scene.style === "knitted" && scene.character === "person"
-    && !["sunny", "partly_cloudy"].includes(scene.weather) ? "all_day" : scene.period;
+/**
+ * Lookup order for one request: festival before basic, and within each the exact time-of-day
+ * image before the all_day one. Knitted-person non-sunny weather started with all_day images
+ * only; time-of-day images can now be added city by city and win as soon as they are on R2.
+ */
+function wallpaperCandidates(scene) {
+  const periods = [scene.period];
+  if (scene.style === "knitted" && scene.character === "person" && scene.period !== "all_day"
+    && !["sunny", "partly_cloudy"].includes(scene.weather)) {
+    periods.push("all_day");
+  }
+  const candidates = [];
+  for (const festival of new Set([scene.festival, "none"])) {
+    for (const period of periods) candidates.push({ ...scene, festival, period });
+  }
+  return candidates;
 }
 
 async function auditScheduledCoverage(event, env) {
@@ -369,10 +375,15 @@ async function auditScheduledCoverage(event, env) {
     for (const style of SUPPORTED_STYLES) {
       for (const character of SUPPORTED_CHARACTERS) {
         const scene = { city, weather, period, character, style, festival };
-        const objectKey = buildWallpaperKey(scene, "png");
-        const object = await env.WALLPAPER_BUCKET.head(objectKey);
-        if (object) available += 1;
-        else missing.push(objectKey);
+        let found = false;
+        for (const candidate of wallpaperCandidates(scene)) {
+          if (await env.WALLPAPER_BUCKET.head(buildWallpaperKey(candidate, "png"))) {
+            found = true;
+            break;
+          }
+        }
+        if (found) available += 1;
+        else missing.push(buildWallpaperKey(scene, "png"));
       }
     }
   }
@@ -618,7 +629,6 @@ function parseAdminScene(form) {
     style: normalizeStyle(form.get("style") || DEFAULT_STYLE),
     festival: normalizeFestival(form.get("festival")) || detectFestival(festivalDate)
   };
-  scene.period = wallpaperPeriod(scene);
   return scene;
 }
 

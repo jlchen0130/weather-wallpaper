@@ -145,10 +145,11 @@ test("scheduled audit checks the sunrise PNG slots without creating objects", as
   }, testEnv(bucket), ctx);
   await Promise.all(ctx.promises);
 
-  assert.equal(bucket.headKeys.length, 20);
-  assert.ok(bucket.headKeys.every((key) => key.endsWith(
-    key.includes("/knitted/person/") ? "_all_day_cloudy.png" : "_sunrise_cloudy.png"
-  )));
+  // Each slot checks the sunrise image; knitted-person cloudy also falls back to all_day.
+  const sunriseKeys = bucket.headKeys.filter((key) => key.endsWith("_sunrise_cloudy.png"));
+  assert.equal(sunriseKeys.length, 20);
+  assert.ok(bucket.headKeys.every((key) => key.endsWith("_sunrise_cloudy.png")
+    || (key.includes("/knitted/person/") && key.endsWith("_all_day_cloudy.png"))));
   assert.deepEqual(bucket.putKeys, []);
 });
 
@@ -172,7 +173,7 @@ for (const weather of canonicalWeathers) {
     const upload = await worker.fetch(new Request("https://example.test/admin/upload",
       { method: "POST", body: form }), testEnv(bucket), executionContext());
     const uploaded = await upload.json();
-    const period = ["sunny", "partly_cloudy"].includes(weather) ? "morning" : "all_day";
+    const period = "morning";
     const expected = `wallpaper/knitted/person/none_HsinchuCounty_person_${period}_${weather}.png`;
     assert.equal(upload.status, 200);
     assert.equal(uploaded.object_key, expected);
@@ -209,6 +210,22 @@ test("explicit all_day and distinct city/county aliases survive upload", async (
   }
 });
 
+test("time-of-day images win over all_day, which stays the fallback", async () => {
+  const bucket = new MemoryR2();
+  const allDayKey = "wallpaper/knitted/person/none_Kaohsiung_person_all_day_cloudy.png";
+  const midnightKey = allDayKey.replace("_all_day_", "_midnight_");
+  bucket.objects.set(allDayKey, { body: new Uint8Array() });
+  const request = () => new Request(
+    "https://example.test/?city=Kaohsiung&weather=cloudy&period=midnight&festival=none");
+  let body = await (await worker.fetch(request(), testEnv(bucket), executionContext())).json();
+  assert.equal(body.object_key, allDayKey);
+  assert.equal(body.period, "all_day");
+  bucket.objects.set(midnightKey, { body: new Uint8Array() });
+  body = await (await worker.fetch(request(), testEnv(bucket), executionContext())).json();
+  assert.equal(body.object_key, midnightKey);
+  assert.equal(body.period, "midnight");
+});
+
 test("festival assets are preferred and basic assets are the fallback", async (t) => {
   const NativeDate = Date;
   class FestivalDate extends NativeDate {
@@ -236,7 +253,6 @@ test("server weather codes select canonical cloudy, rain and thunder categories"
     const bucket = new MemoryR2();
     bucket.get = async (key) => {
       assert.ok(key.endsWith(`_${weather}.png`));
-      if (!["sunny", "partly_cloudy"].includes(weather)) assert.ok(key.includes("_all_day_"));
       return { body: new Uint8Array() };
     };
     t.mock.method(globalThis, "fetch", async () => Response.json({ weather: [{ id, main: "Clouds" }] }));

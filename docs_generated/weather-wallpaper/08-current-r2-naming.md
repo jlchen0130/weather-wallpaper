@@ -14,7 +14,7 @@ Rules:
 - `city`: normalized city-level name such as `Kaohsiung`.
 - `period`: `sunrise`, `morning`, `afternoon`, `sunset`, `night`, `midnight`, or `all_day`.
 - `weather`: `sunny`, `partly_cloudy`, `cloudy`, `overcast`, `light_rain`, `heavy_rain`, `typhoon`, `fog`, `haze`, `strong_wind`, `thunder_shower`, `thunderstorm`, `heatwave`, or `cold_wave`.
-- For `knitted/person`, only `sunny` and `partly_cloudy` use six time periods. All other weather uses `all_day` for both uploads and lookups, including festival assets.
+- Uploads keep the period they are given. For `knitted/person` weather other than `sunny` and `partly_cloudy`, a lookup tries the exact time period first and falls back to `all_day`, so six-period sets (for example `none_Kaohsiung_person_midnight_cloudy.png`) can be added city by city. Lookup order: festival period, festival `all_day`, basic period, basic `all_day`.
 - `torrential_rain` is an input alias for `heavy_rain`, not a stored category.
 - `HsinchuCity`, `HsinchuCounty`, `ChiayiCity`, and `ChiayiCounty` are distinct city identifiers.
 - Keep underscores in weather and `all_day`; do not parse filenames by fixed underscore positions.
