@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.40
+
+- Removed the character picker; the person collection is the only character.
+
 ## 4.39
 
 - Location now always comes from GPS; the custom city setting was removed.

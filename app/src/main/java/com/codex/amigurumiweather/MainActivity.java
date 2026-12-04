@@ -78,7 +78,6 @@ public class MainActivity extends Activity {
     private ImageView preview;
     private CheckBox useCustomLanguage;
     private EditText customLanguage;
-    private Spinner characterSpinner;
     private CheckBox dynamicWallpaperToggle;
     private boolean syncInProgress = false;
     private EditText adminToken;
@@ -108,8 +107,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
-        // 4.39: custom city and style choices were removed; clear what older versions saved.
-        prefs.edit().putBoolean(AppConfig.KEY_USE_CUSTOM, false).putString(AppConfig.KEY_STYLE, AppConfig.ONLY_STYLE).apply();
+        // 4.39/4.40: custom city, style and character choices were removed; clear what older versions saved.
+        prefs.edit().putBoolean(AppConfig.KEY_USE_CUSTOM, false).putString(AppConfig.KEY_STYLE, AppConfig.ONLY_STYLE)
+            .putString(AppConfig.KEY_CHARACTER, AppConfig.ONLY_CHARACTER).apply();
         if (isAdminApp()) {
             setContentView(buildAdminUi());
         } else {
@@ -211,10 +211,6 @@ public class MainActivity extends Activity {
         regionSection.setOrientation(LinearLayout.VERTICAL);
         root.addView(regionSection);
         fillRegionSection();
-
-        root.addView(label("\u4e3b\u89d2"));
-        characterSpinner = spinner(CharacterOptions.LABELS, CharacterOptions.LABELS[CharacterOptions.indexOf(prefs.getString(AppConfig.KEY_CHARACTER, "person"))]);
-        root.addView(characterSpinner);
 
         dynamicWallpaperToggle = new CheckBox(this);
         dynamicWallpaperToggle.setText("\u555f\u7528\u52d5\u614b\u684c\u5e03");
@@ -443,9 +439,7 @@ public class MainActivity extends Activity {
         String city = prefs.getString(AppConfig.KEY_CUSTOM_CITY, "Kaohsiung");
         String language = customLanguage != null ? customLanguage.getText().toString().trim()
             : prefs.getString(AppConfig.KEY_CUSTOM_LANGUAGE, "");
-        String character = characterSpinner != null
-            ? CharacterOptions.valueAt(characterSpinner.getSelectedItemPosition())
-            : prefs.getString(AppConfig.KEY_CHARACTER, "person");
+        String character = AppConfig.ONLY_CHARACTER;
         String style = AppConfig.ONLY_STYLE;
         boolean dynamicEnabled = dynamicWallpaperToggle != null && dynamicWallpaperToggle.isChecked();
         prefs.edit()
@@ -849,6 +843,8 @@ class AppConfig {
     static final String PREFS = "theme_config";
     // Only the needle-felt (knitted) collection exists on R2.
     static final String ONLY_STYLE = "knitted";
+    // Only the person collection exists on R2.
+    static final String ONLY_CHARACTER = "person";
     static final String DEFAULT_THEME_SERVER_URL = "https://amigurumi-weather-theme-server.wemmei0130.workers.dev";
     static final int DEFAULT_UPDATE_MINUTES = 30;
     static final String KEY_WEATHER_BACKEND_URL = "weather_backend_url";
@@ -1048,7 +1044,7 @@ class ServerWallpaperClient {
                 + "&weather=" + enc(scene.weather)
                 + "&period=" + enc(scene.timePeriod)
                 + "&serverWeather=1"
-                + "&character=" + enc(prefs.getString(AppConfig.KEY_CHARACTER, "person"))
+                + "&character=" + enc(AppConfig.ONLY_CHARACTER)
                 + "&style=" + enc(AppConfig.ONLY_STYLE)
                 + "&tempMin=" + scene.tempMin
                 + "&tempMax=" + scene.tempMax
@@ -1271,7 +1267,7 @@ class WeatherScene {
 class SceneKeys {
     static String forContext(Context context, WeatherScene scene) {
         SharedPreferences prefs = context.getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
-        String character = prefs.getString(AppConfig.KEY_CHARACTER, "person");
+        String character = AppConfig.ONLY_CHARACTER;
         String style = AppConfig.ONLY_STYLE;
         return scene.sceneKey() + "|" + character + "|" + style;
     }
