@@ -217,11 +217,19 @@ public class MainActivity extends Activity {
         dynamicWallpaperToggle.setChecked(prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false));
         root.addView(dynamicWallpaperToggle);
 
+        TextView liveState = new TextView(this);
+        liveState.setText(WallpaperApply.liveActive(this)
+            ? "目前手機已套用動態桌布"
+            : "目前手機沒有套用動態桌布，會直接更換一般桌布");
+        liveState.setTextColor(Color.rgb(92, 74, 62));
+        liveState.setPadding(dp(8), 0, 0, dp(8));
+        root.addView(liveState);
+
         Button save = new Button(this);
         save.setText("\u5132\u5b58\u4e26\u540c\u6b65");
         save.setOnClickListener(v -> {
-            boolean openPicker = dynamicWallpaperToggle.isChecked()
-                && !prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false);
+            // Reopen the picker whenever our live wallpaper isn't actually applied, not just the first time.
+            boolean openPicker = dynamicWallpaperToggle.isChecked() && !WallpaperApply.liveActive(this);
             saveSettings();
             WallpaperSyncReceiver.schedule(this);
             setContentView(buildUi());
@@ -722,7 +730,7 @@ public class MainActivity extends Activity {
                         ? "Status: server checked. Keeping latest wallpaper. " + ServerWallpaperClient.lastError()
                         : "Status: server unavailable. Keeping latest wallpaper. " + ServerWallpaperClient.lastError();
                     if (cached != null) {
-                        if (!dynamicEnabled) {
+                        if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                             try {
                                 WallpaperManager.getInstance(this).setBitmap(cached);
                                 statusMessage = statusMessage + " Cached wallpaper applied.";
@@ -749,28 +757,33 @@ public class MainActivity extends Activity {
                     .putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(this, scene))
                     .apply();
 
-                if (!dynamicEnabled) {
+                String time = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.TAIWAN).format(new java.util.Date());
+                String result;
+                if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                     try {
                         WallpaperManager.getInstance(this).setBitmap(bitmap);
+                        result = dynamicEnabled
+                            ? "動態桌布未套用，已改換一般桌布"
+                            : "已更新手機桌布";
                     } catch (Exception error) {
-                        status("Status: wallpaper downloaded, but static apply failed. " + error.getMessage());
+                        result = "桌布已下載，但手機拒絕更換：" + error.getMessage();
                     }
+                } else {
+                    result = "已更新動態桌布";
                 }
 
                 Bitmap previewBitmap = bitmap;
+                String finalResult = result + "（" + time + "，" + scene.cityLocal + "、" + scene.weather + "）";
                 runOnUiThread(() -> {
                     if (preview != null) preview.setImageBitmap(Bitmap.createScaledBitmap(previewBitmap, 360, 640, true));
-                    if (statusText != null) {
-                        String mode = dynamicEnabled ? "dynamic cache updated" : "static wallpaper updated";
-                        statusText.setText("Status: " + mode + " for " + scene.cityEnglish + ", " + scene.weather + ".");
-                    }
+                    if (statusText != null) statusText.setText(finalResult);
                 });
             } catch (Exception error) {
                 Bitmap cached = WallpaperStore.load(this);
                 if (cached != null) {
                     boolean dynamicEnabled = prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false);
                     String message = "Status: connection error. Keeping latest wallpaper. " + error.getMessage();
-                    if (!dynamicEnabled) {
+                    if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                         try {
                             WallpaperManager.getInstance(this).setBitmap(cached);
                             message = message + " Cached wallpaper applied.";
@@ -794,8 +807,8 @@ public class MainActivity extends Activity {
     }
 
     private void applyCachedWallpaper(String message) {
-        applyCachedWallpaper(message, AppConfig.WALLPAPER_MODE_STATIC.equals(
-            prefs.getString(AppConfig.KEY_WALLPAPER_MODE, AppConfig.WALLPAPER_MODE_STATIC)));
+        applyCachedWallpaper(message, WallpaperApply.needsStatic(this,
+            prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false)));
     }
 
     private void applyCachedWallpaper(String message, boolean applyStaticWallpaper) {

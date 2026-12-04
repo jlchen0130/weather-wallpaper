@@ -64,7 +64,7 @@ public class WallpaperSyncReceiver extends BroadcastReceiver {
                 .putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(context, scene))
                 .apply();
 
-            if (!dynamicEnabled) {
+            if (WallpaperApply.needsStatic(context, dynamicEnabled)) {
                 WallpaperManager.getInstance(context).setBitmap(bitmap);
             }
         } catch (Exception ignored) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.41
+
+- Sync now checks whether our live wallpaper is really applied. If "dynamic wallpaper" is checked but the phone shows something else, a static wallpaper is set instead of only updating the cache.
+- Save reopens the live wallpaper picker whenever ours isn't applied, not only the first time.
+- Settings show whether the live wallpaper is applied; the home status shows the result and time of the last sync in Chinese.
+
 ## 4.40
 
 - Removed the character picker; the person collection is the only character.
