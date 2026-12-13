@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.43
+
+- Settings have an "更新 App" button. It checks the latest GitHub release and opens the matching APK download when it is newer; the Google Play build opens its store page.
+
 ## 4.42
 
 - Background updates now run as a network-aware job every 30 minutes plus right after each time-of-day change, and retry on failure. The old hourly alarm had no network while the phone slept and gave up silently.

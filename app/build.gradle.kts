@@ -40,8 +40,8 @@ android {
         applicationId = "com.codex.amigurumiweather"
         minSdk = 26
         targetSdk = 36
-        versionCode = 442
-        versionName = "4.42"
+        versionCode = 443
+        versionName = "4.43"
         buildConfigField("boolean", "REGION_LOCK", "false")
     }
 

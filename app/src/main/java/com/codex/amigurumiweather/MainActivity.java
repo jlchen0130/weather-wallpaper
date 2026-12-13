@@ -278,6 +278,11 @@ public class MainActivity extends Activity {
         });
         root.addView(save, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
 
+        Button update = new Button(this);
+        update.setText("更新 App");
+        update.setOnClickListener(v -> updateApp(update));
+        root.addView(update, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+
         TextView version = new TextView(this);
         version.setText("App \u7248\u672c\uff1a" + AppVersion.currentName(this));
         version.setGravity(Gravity.CENTER);
@@ -876,6 +881,49 @@ public class MainActivity extends Activity {
             preview.setImageBitmap(Bitmap.createScaledBitmap(cached, 360, 640, true));
             statusText.setText(message);
         });
+    }
+
+    private void updateApp(Button button) {
+        if ("play".equals(BuildConfig.FLAVOR)) {
+            if (!openUrl("market://details?id=" + getPackageName())) {
+                openUrl("https://play.google.com/store/apps/details?id=" + getPackageName());
+            }
+            return;
+        }
+        button.setEnabled(false);
+        button.setText("檢查更新中…");
+        new Thread(() -> {
+            String message;
+            String url = null;
+            try {
+                AppUpdate found = AppUpdate.parse(Http.get(new URL(AppUpdate.LATEST_RELEASE), null),
+                    AppVersion.currentName(this), BuildConfig.FLAVOR);
+                url = found != null ? found.apkUrl : null;
+                message = found != null
+                    ? "正在下載 " + found.version + "，完成後點開檔案安裝"
+                    : "已經是最新版本 " + AppVersion.currentName(this);
+            } catch (Exception error) {
+                message = "無法檢查更新，請確認網路後再試";
+            }
+            String finalMessage = message;
+            String finalUrl = url;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                button.setEnabled(true);
+                button.setText("更新 App");
+                boolean opened = finalUrl == null || openUrl(finalUrl);
+                Toast.makeText(this, opened ? finalMessage : "找不到瀏覽器，無法下載更新", Toast.LENGTH_LONG).show();
+            });
+        }).start();
+    }
+
+    private boolean openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            return true;
+        } catch (android.content.ActivityNotFoundException error) {
+            return false;
+        }
     }
 
     private void openLiveWallpaperPicker() {
