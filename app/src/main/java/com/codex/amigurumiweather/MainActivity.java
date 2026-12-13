@@ -79,7 +79,9 @@ public class MainActivity extends Activity {
     private CheckBox useCustomLanguage;
     private EditText customLanguage;
     private CheckBox dynamicWallpaperToggle;
-    private boolean syncInProgress = false;
+    private volatile boolean syncInProgress = false;
+    private volatile boolean syncAgain = false;
+    private boolean startedBefore = false;
     private EditText adminToken;
     private EditText adminCity;
     private EditText adminCountry;
@@ -124,6 +126,21 @@ public class MainActivity extends Activity {
             syncLatestWallpaper(true);
             syncHandler.postDelayed(hourlySync, AUTO_SYNC_INTERVAL_MS);
         }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        // onCreate already syncs; coming back from recents must refresh the GPS city and weather too.
+        if (startedBefore && !isAdminApp()) syncLatestWallpaper(true);
+        startedBefore = true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        // The first sync ran before the user could answer, so it used the default city.
+        if (requestCode == 100 && !isAdminApp()) syncLatestWallpaper(true);
     }
 
     @Override
@@ -224,6 +241,28 @@ public class MainActivity extends Activity {
         liveState.setTextColor(Color.rgb(92, 74, 62));
         liveState.setPadding(dp(8), 0, 0, dp(8));
         root.addView(liveState);
+
+        long backgroundMs = prefs.getLong(AppConfig.KEY_LAST_BACKGROUND_MS, 0L);
+        TextView background = new TextView(this);
+        background.setText(backgroundMs == 0L
+            ? "背景自動更新：還沒有執行過"
+            : "背景自動更新：" + new java.text.SimpleDateFormat("MM/dd HH:mm", Locale.TAIWAN)
+                .format(new java.util.Date(backgroundMs)) + " " + prefs.getString(AppConfig.KEY_LAST_BACKGROUND_RESULT, ""));
+        background.setTextColor(Color.rgb(92, 74, 62));
+        background.setPadding(dp(8), 0, 0, dp(8));
+        root.addView(background);
+
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        if (power != null && !power.isIgnoringBatteryOptimizations(getPackageName())) {
+            Button battery = new Button(this);
+            battery.setText("桌布沒有自動更新？開啟電池設定");
+            battery.setOnClickListener(v -> {
+                Toast.makeText(this, "請到「電池」選「不受限制」或允許背景活動", Toast.LENGTH_LONG).show();
+                startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)));
+            });
+            root.addView(battery);
+        }
 
         Button save = new Button(this);
         save.setText("\u5132\u5b58\u4e26\u540c\u6b65");
@@ -672,7 +711,7 @@ public class MainActivity extends Activity {
                     statusText.setText("Status: server wallpaper ready. Applying to phone...");
                 });
 
-                WallpaperManager.getInstance(this).setBitmap(bitmap);
+                WallpaperApply.apply(this, bitmap);
                 prefs.edit().putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(this, scene)).apply();
                 Bitmap finalBitmap = bitmap;
                 String source = usedFallback ? "fallback" : "server";
@@ -688,7 +727,7 @@ public class MainActivity extends Activity {
                     Bitmap bitmap = LocalWallpaperRenderer.render(scene);
                     try {
                         WallpaperStore.save(this, bitmap);
-                        WallpaperManager.getInstance(this).setBitmap(bitmap);
+                        WallpaperApply.apply(this, bitmap);
                     } catch (Exception ignored) {
                     }
                     runOnUiThread(() -> {
@@ -713,7 +752,10 @@ public class MainActivity extends Activity {
     }
 
     private void syncLatestWallpaper(boolean force) {
-        if (syncInProgress) return;
+        if (syncInProgress) {
+            if (force) syncAgain = true;
+            return;
+        }
         long now = System.currentTimeMillis();
         long lastSync = prefs.getLong(AppConfig.KEY_LAST_SYNC_MS, 0L);
         if (!force && now - lastSync < AUTO_SYNC_INTERVAL_MS) return;
@@ -721,6 +763,7 @@ public class MainActivity extends Activity {
         status("Status: syncing latest wallpaper...");
         executor.execute(() -> {
             try {
+                SceneResolver.refreshLocation(this);
                 WeatherScene scene = SceneResolver.resolve(this);
                 Bitmap bitmap = ServerWallpaperClient.fetchOrCreate(this, scene);
                 boolean dynamicEnabled = prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false);
@@ -732,7 +775,7 @@ public class MainActivity extends Activity {
                     if (cached != null) {
                         if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                             try {
-                                WallpaperManager.getInstance(this).setBitmap(cached);
+                                WallpaperApply.apply(this, cached);
                                 statusMessage = statusMessage + " Cached wallpaper applied.";
                             } catch (Exception error) {
                                 statusMessage = statusMessage + " Cached apply failed: " + error.getMessage();
@@ -761,7 +804,7 @@ public class MainActivity extends Activity {
                 String result;
                 if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                     try {
-                        WallpaperManager.getInstance(this).setBitmap(bitmap);
+                        WallpaperApply.applyIfChanged(this, bitmap);
                         result = dynamicEnabled
                             ? "動態桌布未套用，已改換一般桌布"
                             : "已更新手機桌布";
@@ -785,7 +828,7 @@ public class MainActivity extends Activity {
                     String message = "Status: connection error. Keeping latest wallpaper. " + error.getMessage();
                     if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                         try {
-                            WallpaperManager.getInstance(this).setBitmap(cached);
+                            WallpaperApply.apply(this, cached);
                             message = message + " Cached wallpaper applied.";
                         } catch (Exception applyError) {
                             message = message + " Cached apply failed: " + applyError.getMessage();
@@ -802,6 +845,12 @@ public class MainActivity extends Activity {
                 }
             } finally {
                 syncInProgress = false;
+                if (syncAgain) {
+                    syncAgain = false;
+                    runOnUiThread(() -> {
+                        if (!isDestroyed()) syncLatestWallpaper(true);
+                    });
+                }
             }
         });
     }
@@ -819,7 +868,7 @@ public class MainActivity extends Activity {
         }
         if (applyStaticWallpaper) {
             try {
-                WallpaperManager.getInstance(this).setBitmap(cached);
+                WallpaperApply.apply(this, cached);
             } catch (Exception ignored) {
             }
         }
@@ -872,6 +921,17 @@ class AppConfig {
     static final String KEY_LAST_SCENE_KEY = "last_scene_key";
     static final String KEY_LAST_SERVER_FILE = "last_server_file";
     static final String KEY_LAST_SYNC_MS = "last_sync_ms";
+    static final String KEY_LAST_DOWNLOAD_MS = "last_download_ms";
+    static final String KEY_LAST_BACKGROUND_MS = "last_background_ms";
+    static final String KEY_LAST_BACKGROUND_RESULT = "last_background_result";
+    static final String KEY_LAST_IMAGE_HASH = "last_image_hash";
+    static final String KEY_APPLIED_FILE = "applied_file";
+    static final String KEY_APPLIED_ID = "applied_wallpaper_id";
+    static final String KEY_CITY_LOCAL = "last_city_local";
+    static final String KEY_CITY_ENGLISH = "last_city_english";
+    static final String KEY_CITY_COUNTRY = "last_city_country";
+    static final String KEY_CITY_LAT = "last_city_lat";
+    static final String KEY_CITY_LON = "last_city_lon";
     static final String KEY_DYNAMIC_ENABLED = "dynamic_enabled";
     static final String KEY_WALLPAPER_MODE = "wallpaper_mode";
     static final String WALLPAPER_MODE_STATIC = "static";
@@ -1039,7 +1099,14 @@ class ServerWallpaperClient {
         return lastNotModified;
     }
 
+    private static final long REDOWNLOAD_MS = 24L * 60L * 60L * 1000L;
+
     static Bitmap fetchOrCreate(Context context, WeatherScene scene) {
+        return fetchOrCreate(context, scene, false);
+    }
+
+    /** reuse: keep the stored image when the server still names the same file (saves mobile data). */
+    static synchronized Bitmap fetchOrCreate(Context context, WeatherScene scene, boolean reuse) {
         try {
             lastError = "";
             lastNotModified = false;
@@ -1070,8 +1137,18 @@ class ServerWallpaperClient {
             String fileName = response.optString("file_name", "");
             String imageUrl = response.optString("image_url", "");
             Bitmap bitmap = null;
+            int imageHash = 0;
+            if (reuse && !fileName.isEmpty() && fileName.equals(prefs.getString(AppConfig.KEY_LAST_SERVER_FILE, ""))
+                && System.currentTimeMillis() - prefs.getLong(AppConfig.KEY_LAST_DOWNLOAD_MS, 0L) < REDOWNLOAD_MS) {
+                bitmap = WallpaperStore.load(context);
+                if (bitmap != null) {
+                    prefs.edit().putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(context, scene)).apply();
+                    return bitmap;
+                }
+            }
             if (!imageUrl.isEmpty()) {
                 byte[] bytes = Http.getBytes(new URL(imageUrl), null);
+                imageHash = Arrays.hashCode(bytes);
                 bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
             }
             if (bitmap == null) {
@@ -1082,6 +1159,8 @@ class ServerWallpaperClient {
             prefs.edit()
                 .putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(context, scene))
                 .putString(AppConfig.KEY_LAST_SERVER_FILE, fileName)
+                .putInt(AppConfig.KEY_LAST_IMAGE_HASH, imageHash)
+                .putLong(AppConfig.KEY_LAST_DOWNLOAD_MS, System.currentTimeMillis())
                 .apply();
             return bitmap;
         } catch (NotModifiedException notModified) {
@@ -1126,9 +1205,63 @@ class SceneResolver {
     static WeatherScene resolve(Context context) throws Exception {
         SharedPreferences prefs = context.getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
         if (RegionLock.isLocked(context)) return resolveLocked(context);
-        Location location = findBestLocation(context);
-        CityInfo city = reverseGeocode(context, location);
-        return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, location.getLatitude(), location.getLongitude())));
+        CityInfo city = currentCity(context);
+        return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, city.latitude, city.longitude)));
+    }
+
+    /**
+     * The city of the current position. Android hides the location from background syncs, so they
+     * use the city remembered from the last time the app was open instead of the default one.
+     */
+    private static CityInfo currentCity(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
+        Location location = findRealLocation(context);
+        if (location != null) {
+            CityInfo city = reverseGeocode(context, location);
+            if (city != null) {
+                prefs.edit()
+                    .putString(AppConfig.KEY_CITY_LOCAL, city.cityLocal)
+                    .putString(AppConfig.KEY_CITY_ENGLISH, city.cityEnglish)
+                    .putString(AppConfig.KEY_CITY_COUNTRY, city.country)
+                    .putFloat(AppConfig.KEY_CITY_LAT, (float) city.latitude)
+                    .putFloat(AppConfig.KEY_CITY_LON, (float) city.longitude)
+                    .apply();
+                return city;
+            }
+        }
+        String saved = prefs.getString(AppConfig.KEY_CITY_LOCAL, null);
+        if (saved != null) {
+            return new CityInfo(saved, prefs.getString(AppConfig.KEY_CITY_ENGLISH, saved),
+                prefs.getString(AppConfig.KEY_CITY_COUNTRY, "Taiwan"),
+                prefs.getFloat(AppConfig.KEY_CITY_LAT, 0f), prefs.getFloat(AppConfig.KEY_CITY_LON, 0f));
+        }
+        return CityDatabase.forName("Kaohsiung");
+    }
+
+    /** Asks for a fresh fix when the last known one is missing or old. Only works while the app is open. */
+    static void refreshLocation(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || (RegionLock.isLocked(context)
+            && RegionLock.lockedRegion(context) != null)) return;
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
+        Location known = findRealLocation(context);
+        if (known != null && System.currentTimeMillis() - known.getTime() < 10L * 60L * 1000L) return;
+        LocationManager manager = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
+        String provider = manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            ? LocationManager.NETWORK_PROVIDER : LocationManager.GPS_PROVIDER;
+        android.os.CancellationSignal cancel = new android.os.CancellationSignal();
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            manager.getCurrentLocation(provider, cancel, Runnable::run, fix -> {
+                freshFix = fix != null ? fix : freshFix;
+                latch.countDown();
+            });
+            if (!latch.await(10, java.util.concurrent.TimeUnit.SECONDS)) cancel.cancel();
+        } catch (InterruptedException interrupted) {
+            cancel.cancel();
+            Thread.currentThread().interrupt();
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            // Keep the last known location.
+        }
     }
 
     /** Free Play tier: the first real GPS fix picks the region, after that GPS is no longer used. */
@@ -1136,16 +1269,14 @@ class SceneResolver {
         TaiwanRegions.Region region = RegionLock.lockedRegion(context);
         if (region == null) {
             Location location = findRealLocation(context);
-            if (location != null) region = RegionLock.lockFrom(context, reverseGeocode(context, location));
+            CityInfo located = location != null ? reverseGeocode(context, location) : null;
+            if (located != null) region = RegionLock.lockFrom(context, located);
         }
         CityInfo city = region != null ? region.toCityInfo() : CityDatabase.forName("Kaohsiung");
         return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, city.latitude, city.longitude)));
     }
 
-    private static Location findBestLocation(Context context) {
-        Location best = findRealLocation(context);
-        return best != null ? best : CityDatabase.forName("Kaohsiung").toLocation();
-    }
+    private static volatile Location freshFix;
 
     private static Location findRealLocation(Context context) {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
@@ -1154,7 +1285,7 @@ class SceneResolver {
         }
 
         LocationManager manager = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
-        Location best = null;
+        Location best = freshFix;
         for (String provider : manager.getProviders(true)) {
             try {
                 Location candidate = manager.getLastKnownLocation(provider);
@@ -1167,6 +1298,7 @@ class SceneResolver {
         return best;
     }
 
+    /** Null when the geocoder is unavailable, so a lookup failure never looks like a move to another city. */
     private static CityInfo reverseGeocode(Context context, Location location) {
         Address address = null;
         try {
@@ -1175,19 +1307,19 @@ class SceneResolver {
             if (addresses != null && !addresses.isEmpty()) address = addresses.get(0);
         } catch (Exception ignored) {
         }
+        if (address == null) return null;
         String country = normalizeCountry(address);
-        String cityLocal = "Kaohsiung";
-        if (address != null) {
-            if ("Taiwan".equals(country)) {
-                if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
-                else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
-                else if (address.getLocality() != null) cityLocal = address.getLocality();
-            } else {
-                if (address.getLocality() != null) cityLocal = address.getLocality();
-                else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
-                else if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
-            }
+        String cityLocal = null;
+        if ("Taiwan".equals(country)) {
+            if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
+            else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
+            else if (address.getLocality() != null) cityLocal = address.getLocality();
+        } else {
+            if (address.getLocality() != null) cityLocal = address.getLocality();
+            else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
+            else if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
         }
+        if (cityLocal == null) return null;
         return new CityInfo(cityLocal, EnglishCityNames.toEnglish(cityLocal), country, location.getLatitude(), location.getLongitude());
     }
 
@@ -1299,14 +1431,6 @@ class CityInfo {
         this.country = country;
         this.latitude = latitude;
         this.longitude = longitude;
-    }
-
-    Location toLocation() {
-        Location location = new Location(LocationManager.NETWORK_PROVIDER);
-        location.setLatitude(latitude);
-        location.setLongitude(longitude);
-        location.setTime(System.currentTimeMillis());
-        return location;
     }
 }
 

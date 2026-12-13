@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.42
+
+- Background updates now run as a network-aware job every 30 minutes plus right after each time-of-day change, and retry on failure. The old hourly alarm had no network while the phone slept and gave up silently.
+- Background updates use the last known GPS city. Android hides the location from background work, and the app used to fall back to Kaohsiung.
+- A failed address lookup no longer counts as being in Kaohsiung (or locks the Play free tier to it).
+- The app syncs again after location permission is granted and whenever it is reopened.
+- Unchanged wallpapers are neither downloaded nor applied again.
+- Settings show the last background update and link to the battery settings.
+
 ## 4.41
 
 - Sync now checks whether our live wallpaper is really applied. If "dynamic wallpaper" is checked but the phone shows something else, a static wallpaper is set instead of only updating the cache.

@@ -14,7 +14,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class DynamicWallpaperService extends WallpaperService {
-    private static final long HOURLY_SYNC_MS = 60L * 60L * 1000L;
+    private static final long WEATHER_SYNC_MS = 30L * 60L * 1000L;
+    private static final long VISIBLE_SYNC_MS = 5L * 60L * 1000L;
 
     @Override
     public Engine onCreateEngine() {
@@ -29,6 +30,7 @@ public class DynamicWallpaperService extends WallpaperService {
         private Bitmap background;
         private long frame;
         private long lastRefresh;
+        private String lastPeriod = "";
 
         private final Runnable drawRunnable = new Runnable() {
             @Override
@@ -99,9 +101,13 @@ public class DynamicWallpaperService extends WallpaperService {
         private void refreshSceneIfNeeded(boolean force) {
             long now = System.currentTimeMillis();
             SharedPreferences prefs = getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
-            long interval = background == null ? 30L * 1000L : Math.min(HOURLY_SYNC_MS, Rules.nextPeriodCheckDelayMillis());
-            if (!force && now - lastRefresh < interval) return;
+            long interval = background == null ? 30L * 1000L : WEATHER_SYNC_MS;
+            // Returning to the home screen checks again after a few minutes, a new time of day at once.
+            if (force) interval = Math.min(interval, VISIBLE_SYNC_MS);
+            String period = Rules.getTimePeriod(java.time.LocalTime.now().getHour());
+            if (period.equals(lastPeriod) && now - lastRefresh < interval) return;
             lastRefresh = now;
+            lastPeriod = period;
 
             executor.execute(() -> {
                 try {
@@ -124,7 +130,7 @@ public class DynamicWallpaperService extends WallpaperService {
                             background = LocalWallpaperRenderer.render(next);
                         }
                     } else if (ServerWallpaperClient.isConfigured(DynamicWallpaperService.this)) {
-                        Bitmap server = ServerWallpaperClient.fetchOrCreate(DynamicWallpaperService.this, next);
+                        Bitmap server = ServerWallpaperClient.fetchOrCreate(DynamicWallpaperService.this, next, true);
                         if (server != null) background = server;
                     }
                 } catch (Exception ignored) {
@@ -137,7 +143,7 @@ public class DynamicWallpaperService extends WallpaperService {
         }
 
         private Bitmap fetchRequiredWallpaper(WeatherScene next) {
-            Bitmap server = ServerWallpaperClient.fetchOrCreate(DynamicWallpaperService.this, next);
+            Bitmap server = ServerWallpaperClient.fetchOrCreate(DynamicWallpaperService.this, next, true);
             if (server != null) return server;
             if (ServerWallpaperClient.isConfigured(DynamicWallpaperService.this)) {
                 return null;
