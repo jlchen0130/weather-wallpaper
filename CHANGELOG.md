@@ -1,5 +1,39 @@
 # Changelog
 
+## 4.43
+
+- Settings have an "更新 App" button. It checks the latest GitHub release and opens the matching APK download when it is newer; the Google Play build opens its store page.
+
+## 4.42
+
+- Background updates now run as a network-aware job every 30 minutes plus right after each time-of-day change, and retry on failure. The old hourly alarm had no network while the phone slept and gave up silently.
+- Background updates use the last known GPS city. Android hides the location from background work, and the app used to fall back to Kaohsiung.
+- A failed address lookup no longer counts as being in Kaohsiung (or locks the Play free tier to it).
+- The app syncs again after location permission is granted and whenever it is reopened.
+- Unchanged wallpapers are neither downloaded nor applied again.
+- Settings show the last background update and link to the battery settings.
+
+## 4.41
+
+- Sync now checks whether our live wallpaper is really applied. If "dynamic wallpaper" is checked but the phone shows something else, a static wallpaper is set instead of only updating the cache.
+- Save reopens the live wallpaper picker whenever ours isn't applied, not only the first time.
+- Settings show whether the live wallpaper is applied; the home status shows the result and time of the last sync in Chinese.
+
+## 4.40
+
+- Removed the character picker; the person collection is the only character.
+
+## 4.39
+
+- Location now always comes from GPS; the custom city setting was removed.
+- Removed the style picker; the needle-felt collection is the only style.
+- Play free tier stays on the first GPS county/city; buying the unlock makes wallpapers follow GPS anywhere.
+
+- Added a `play` flavor for Google Play: the free tier stays on the county/city of the first GPS fix, and the one-time in-app product `unlock_all_regions` opens all 22 Taiwan regions.
+- Added the 22 Taiwan regions with real coordinates for weather lookups.
+- Added optional release signing from an untracked keystore.properties.
+- Added the Play privacy policy and launch checklist under docs/play-store.
+
 ## 4.38
 
 - Added an admin-only wallpaper QA mode that steps through every wallpaper in the R2 collection.

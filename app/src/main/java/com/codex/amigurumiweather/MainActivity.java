@@ -76,14 +76,12 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private TextView statusText;
     private ImageView preview;
-    private EditText customCity;
-    private CheckBox useCustomLocation;
     private CheckBox useCustomLanguage;
     private EditText customLanguage;
-    private Spinner characterSpinner;
-    private Spinner styleSpinner;
     private CheckBox dynamicWallpaperToggle;
-    private boolean syncInProgress = false;
+    private volatile boolean syncInProgress = false;
+    private volatile boolean syncAgain = false;
+    private boolean startedBefore = false;
     private EditText adminToken;
     private EditText adminCity;
     private EditText adminCountry;
@@ -97,6 +95,8 @@ public class MainActivity extends Activity {
     private TextView adminPrompt;
     private TextView adminImageStatus;
     private Uri adminImageUri;
+    private LinearLayout regionSection;
+    private PlayBilling billing;
     private final Runnable hourlySync = new Runnable() {
         @Override
         public void run() {
@@ -109,9 +109,16 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
+        // 4.39/4.40: custom city, style and character choices were removed; clear what older versions saved.
+        prefs.edit().putBoolean(AppConfig.KEY_USE_CUSTOM, false).putString(AppConfig.KEY_STYLE, AppConfig.ONLY_STYLE)
+            .putString(AppConfig.KEY_CHARACTER, AppConfig.ONLY_CHARACTER).apply();
         if (isAdminApp()) {
             setContentView(buildAdminUi());
         } else {
+            if (RegionLock.enabled()) {
+                billing = new PlayBilling(this, this::onBillingChanged);
+                billing.start();
+            }
             setContentView(buildUi());
             requestLocationPermissionIfNeeded();
             WallpaperSyncReceiver.schedule(this);
@@ -122,9 +129,25 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        // onCreate already syncs; coming back from recents must refresh the GPS city and weather too.
+        if (startedBefore && !isAdminApp()) syncLatestWallpaper(true);
+        startedBefore = true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        // The first sync ran before the user could answer, so it used the default city.
+        if (requestCode == 100 && !isAdminApp()) syncLatestWallpaper(true);
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         syncHandler.removeCallbacks(hourlySync);
+        if (billing != null) billing.end();
         executor.shutdownNow();
     }
 
@@ -200,33 +223,52 @@ public class MainActivity extends Activity {
         header.addView(title, new LinearLayout.LayoutParams(0, dp(52), 1f));
         root.addView(header);
 
-        useCustomLocation = new CheckBox(this);
-        useCustomLocation.setText("\u4f7f\u7528\u81ea\u8a02\u5730\u9ede\uff0c\u4e0d\u4f7f\u7528 GPS");
-        useCustomLocation.setChecked(prefs.getBoolean(AppConfig.KEY_USE_CUSTOM, false));
-        root.addView(useCustomLocation);
-
-        customCity = input("\u81ea\u8a02\u5730\u9ede\uff1aKaohsiung / Taipei / Tokyo", AppConfig.KEY_CUSTOM_CITY, false);
-        if (customCity.getText().toString().trim().isEmpty()) customCity.setText("Kaohsiung");
-        root.addView(customCity);
-
-        root.addView(label("\u4e3b\u89d2"));
-        characterSpinner = spinner(CharacterOptions.LABELS, CharacterOptions.LABELS[CharacterOptions.indexOf(prefs.getString(AppConfig.KEY_CHARACTER, "person"))]);
-        root.addView(characterSpinner);
-
-        root.addView(label("\u756b\u98a8"));
-        styleSpinner = spinner(StyleOptions.LABELS, StyleOptions.LABELS[StyleOptions.indexOf(prefs.getString(AppConfig.KEY_STYLE, "knitted"))]);
-        root.addView(styleSpinner);
+        // Location always comes from GPS; the Play free tier additionally locks to the first fix.
+        regionSection = new LinearLayout(this);
+        regionSection.setOrientation(LinearLayout.VERTICAL);
+        root.addView(regionSection);
+        fillRegionSection();
 
         dynamicWallpaperToggle = new CheckBox(this);
         dynamicWallpaperToggle.setText("\u555f\u7528\u52d5\u614b\u684c\u5e03");
         dynamicWallpaperToggle.setChecked(prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false));
         root.addView(dynamicWallpaperToggle);
 
+        TextView liveState = new TextView(this);
+        liveState.setText(WallpaperApply.liveActive(this)
+            ? "目前手機已套用動態桌布"
+            : "目前手機沒有套用動態桌布，會直接更換一般桌布");
+        liveState.setTextColor(Color.rgb(92, 74, 62));
+        liveState.setPadding(dp(8), 0, 0, dp(8));
+        root.addView(liveState);
+
+        long backgroundMs = prefs.getLong(AppConfig.KEY_LAST_BACKGROUND_MS, 0L);
+        TextView background = new TextView(this);
+        background.setText(backgroundMs == 0L
+            ? "背景自動更新：還沒有執行過"
+            : "背景自動更新：" + new java.text.SimpleDateFormat("MM/dd HH:mm", Locale.TAIWAN)
+                .format(new java.util.Date(backgroundMs)) + " " + prefs.getString(AppConfig.KEY_LAST_BACKGROUND_RESULT, ""));
+        background.setTextColor(Color.rgb(92, 74, 62));
+        background.setPadding(dp(8), 0, 0, dp(8));
+        root.addView(background);
+
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        if (power != null && !power.isIgnoringBatteryOptimizations(getPackageName())) {
+            Button battery = new Button(this);
+            battery.setText("桌布沒有自動更新？開啟電池設定");
+            battery.setOnClickListener(v -> {
+                Toast.makeText(this, "請到「電池」選「不受限制」或允許背景活動", Toast.LENGTH_LONG).show();
+                startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)));
+            });
+            root.addView(battery);
+        }
+
         Button save = new Button(this);
         save.setText("\u5132\u5b58\u4e26\u540c\u6b65");
         save.setOnClickListener(v -> {
-            boolean openPicker = dynamicWallpaperToggle.isChecked()
-                && !prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false);
+            // Reopen the picker whenever our live wallpaper isn't actually applied, not just the first time.
+            boolean openPicker = dynamicWallpaperToggle.isChecked() && !WallpaperApply.liveActive(this);
             saveSettings();
             WallpaperSyncReceiver.schedule(this);
             setContentView(buildUi());
@@ -235,6 +277,11 @@ public class MainActivity extends Activity {
             if (openPicker) openLiveWallpaperPicker();
         });
         root.addView(save, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+
+        Button update = new Button(this);
+        update.setText("更新 App");
+        update.setOnClickListener(v -> updateApp(update));
+        root.addView(update, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
 
         TextView version = new TextView(this);
         version.setText("App \u7248\u672c\uff1a" + AppVersion.currentName(this));
@@ -253,6 +300,41 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(root);
         return scroll;
+    }
+
+    /** Free Play users see their fixed region and the unlock button; everyone else follows GPS. */
+    private void fillRegionSection() {
+        if (regionSection == null) return;
+        regionSection.removeAllViews();
+        if (RegionLock.isLocked(this)) {
+            TaiwanRegions.Region region = RegionLock.lockedRegion(this);
+            TextView info = label(region != null
+                ? "免費版：桌布地區固定為「" + region.nameZh + "」（第一次定位的縣市）"
+                : "免費版：第一次成功定位後，桌布會固定在當時所在的縣市");
+            regionSection.addView(info);
+            String price = billing != null ? billing.formattedPrice() : null;
+            Button unlock = new Button(this);
+            unlock.setText(price != null
+                ? "解鎖全部地區（" + price + "）"
+                : "解鎖全部地區");
+            unlock.setOnClickListener(v -> {
+                if (billing == null || !billing.launchPurchase(this)) {
+                    Toast.makeText(this, "暫時無法連線 Google Play，請稍後再試", Toast.LENGTH_LONG).show();
+                }
+            });
+            regionSection.addView(unlock, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+            return;
+        }
+        regionSection.addView(label(RegionLock.enabled()
+            ? "已解鎖全部地區：桌布跟著目前 GPS 所在的縣市"
+            : "地區：依 GPS 定位自動切換"));
+    }
+
+    private void onBillingChanged(String message) {
+        runOnUiThread(() -> {
+            if (message != null) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            if (regionSection != null && regionSection.isAttachedToWindow()) fillRegionSection();
+        });
     }
 
     private View buildAdminUi() {
@@ -405,17 +487,12 @@ public class MainActivity extends Activity {
     }
 
     private void saveSettings() {
-        boolean useCustom = useCustomLocation != null && useCustomLocation.isChecked();
-        String city = customCity != null ? customCity.getText().toString().trim()
-            : prefs.getString(AppConfig.KEY_CUSTOM_CITY, "Kaohsiung");
+        boolean useCustom = false;
+        String city = prefs.getString(AppConfig.KEY_CUSTOM_CITY, "Kaohsiung");
         String language = customLanguage != null ? customLanguage.getText().toString().trim()
             : prefs.getString(AppConfig.KEY_CUSTOM_LANGUAGE, "");
-        String character = characterSpinner != null
-            ? CharacterOptions.valueAt(characterSpinner.getSelectedItemPosition())
-            : prefs.getString(AppConfig.KEY_CHARACTER, "person");
-        String style = styleSpinner != null
-            ? StyleOptions.valueAt(styleSpinner.getSelectedItemPosition())
-            : prefs.getString(AppConfig.KEY_STYLE, "knitted");
+        String character = AppConfig.ONLY_CHARACTER;
+        String style = AppConfig.ONLY_STYLE;
         boolean dynamicEnabled = dynamicWallpaperToggle != null && dynamicWallpaperToggle.isChecked();
         prefs.edit()
             .putBoolean(AppConfig.KEY_USE_CUSTOM, useCustom)
@@ -639,7 +716,7 @@ public class MainActivity extends Activity {
                     statusText.setText("Status: server wallpaper ready. Applying to phone...");
                 });
 
-                WallpaperManager.getInstance(this).setBitmap(bitmap);
+                WallpaperApply.apply(this, bitmap);
                 prefs.edit().putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(this, scene)).apply();
                 Bitmap finalBitmap = bitmap;
                 String source = usedFallback ? "fallback" : "server";
@@ -655,7 +732,7 @@ public class MainActivity extends Activity {
                     Bitmap bitmap = LocalWallpaperRenderer.render(scene);
                     try {
                         WallpaperStore.save(this, bitmap);
-                        WallpaperManager.getInstance(this).setBitmap(bitmap);
+                        WallpaperApply.apply(this, bitmap);
                     } catch (Exception ignored) {
                     }
                     runOnUiThread(() -> {
@@ -680,7 +757,10 @@ public class MainActivity extends Activity {
     }
 
     private void syncLatestWallpaper(boolean force) {
-        if (syncInProgress) return;
+        if (syncInProgress) {
+            if (force) syncAgain = true;
+            return;
+        }
         long now = System.currentTimeMillis();
         long lastSync = prefs.getLong(AppConfig.KEY_LAST_SYNC_MS, 0L);
         if (!force && now - lastSync < AUTO_SYNC_INTERVAL_MS) return;
@@ -688,6 +768,7 @@ public class MainActivity extends Activity {
         status("Status: syncing latest wallpaper...");
         executor.execute(() -> {
             try {
+                SceneResolver.refreshLocation(this);
                 WeatherScene scene = SceneResolver.resolve(this);
                 Bitmap bitmap = ServerWallpaperClient.fetchOrCreate(this, scene);
                 boolean dynamicEnabled = prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false);
@@ -697,9 +778,9 @@ public class MainActivity extends Activity {
                         ? "Status: server checked. Keeping latest wallpaper. " + ServerWallpaperClient.lastError()
                         : "Status: server unavailable. Keeping latest wallpaper. " + ServerWallpaperClient.lastError();
                     if (cached != null) {
-                        if (!dynamicEnabled) {
+                        if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                             try {
-                                WallpaperManager.getInstance(this).setBitmap(cached);
+                                WallpaperApply.apply(this, cached);
                                 statusMessage = statusMessage + " Cached wallpaper applied.";
                             } catch (Exception error) {
                                 statusMessage = statusMessage + " Cached apply failed: " + error.getMessage();
@@ -724,30 +805,35 @@ public class MainActivity extends Activity {
                     .putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(this, scene))
                     .apply();
 
-                if (!dynamicEnabled) {
+                String time = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.TAIWAN).format(new java.util.Date());
+                String result;
+                if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                     try {
-                        WallpaperManager.getInstance(this).setBitmap(bitmap);
+                        WallpaperApply.applyIfChanged(this, bitmap);
+                        result = dynamicEnabled
+                            ? "動態桌布未套用，已改換一般桌布"
+                            : "已更新手機桌布";
                     } catch (Exception error) {
-                        status("Status: wallpaper downloaded, but static apply failed. " + error.getMessage());
+                        result = "桌布已下載，但手機拒絕更換：" + error.getMessage();
                     }
+                } else {
+                    result = "已更新動態桌布";
                 }
 
                 Bitmap previewBitmap = bitmap;
+                String finalResult = result + "（" + time + "，" + scene.cityLocal + "、" + scene.weather + "）";
                 runOnUiThread(() -> {
                     if (preview != null) preview.setImageBitmap(Bitmap.createScaledBitmap(previewBitmap, 360, 640, true));
-                    if (statusText != null) {
-                        String mode = dynamicEnabled ? "dynamic cache updated" : "static wallpaper updated";
-                        statusText.setText("Status: " + mode + " for " + scene.cityEnglish + ", " + scene.weather + ".");
-                    }
+                    if (statusText != null) statusText.setText(finalResult);
                 });
             } catch (Exception error) {
                 Bitmap cached = WallpaperStore.load(this);
                 if (cached != null) {
                     boolean dynamicEnabled = prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false);
                     String message = "Status: connection error. Keeping latest wallpaper. " + error.getMessage();
-                    if (!dynamicEnabled) {
+                    if (WallpaperApply.needsStatic(this, dynamicEnabled)) {
                         try {
-                            WallpaperManager.getInstance(this).setBitmap(cached);
+                            WallpaperApply.apply(this, cached);
                             message = message + " Cached wallpaper applied.";
                         } catch (Exception applyError) {
                             message = message + " Cached apply failed: " + applyError.getMessage();
@@ -764,13 +850,19 @@ public class MainActivity extends Activity {
                 }
             } finally {
                 syncInProgress = false;
+                if (syncAgain) {
+                    syncAgain = false;
+                    runOnUiThread(() -> {
+                        if (!isDestroyed()) syncLatestWallpaper(true);
+                    });
+                }
             }
         });
     }
 
     private void applyCachedWallpaper(String message) {
-        applyCachedWallpaper(message, AppConfig.WALLPAPER_MODE_STATIC.equals(
-            prefs.getString(AppConfig.KEY_WALLPAPER_MODE, AppConfig.WALLPAPER_MODE_STATIC)));
+        applyCachedWallpaper(message, WallpaperApply.needsStatic(this,
+            prefs.getBoolean(AppConfig.KEY_DYNAMIC_ENABLED, false)));
     }
 
     private void applyCachedWallpaper(String message, boolean applyStaticWallpaper) {
@@ -781,7 +873,7 @@ public class MainActivity extends Activity {
         }
         if (applyStaticWallpaper) {
             try {
-                WallpaperManager.getInstance(this).setBitmap(cached);
+                WallpaperApply.apply(this, cached);
             } catch (Exception ignored) {
             }
         }
@@ -789,6 +881,49 @@ public class MainActivity extends Activity {
             preview.setImageBitmap(Bitmap.createScaledBitmap(cached, 360, 640, true));
             statusText.setText(message);
         });
+    }
+
+    private void updateApp(Button button) {
+        if ("play".equals(BuildConfig.FLAVOR)) {
+            if (!openUrl("market://details?id=" + getPackageName())) {
+                openUrl("https://play.google.com/store/apps/details?id=" + getPackageName());
+            }
+            return;
+        }
+        button.setEnabled(false);
+        button.setText("檢查更新中…");
+        new Thread(() -> {
+            String message;
+            String url = null;
+            try {
+                AppUpdate found = AppUpdate.parse(Http.get(new URL(AppUpdate.LATEST_RELEASE), null),
+                    AppVersion.currentName(this), BuildConfig.FLAVOR);
+                url = found != null ? found.apkUrl : null;
+                message = found != null
+                    ? "正在下載 " + found.version + "，完成後點開檔案安裝"
+                    : "已經是最新版本 " + AppVersion.currentName(this);
+            } catch (Exception error) {
+                message = "無法檢查更新，請確認網路後再試";
+            }
+            String finalMessage = message;
+            String finalUrl = url;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                button.setEnabled(true);
+                button.setText("更新 App");
+                boolean opened = finalUrl == null || openUrl(finalUrl);
+                Toast.makeText(this, opened ? finalMessage : "找不到瀏覽器，無法下載更新", Toast.LENGTH_LONG).show();
+            });
+        }).start();
+    }
+
+    private boolean openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            return true;
+        } catch (android.content.ActivityNotFoundException error) {
+            return false;
+        }
     }
 
     private void openLiveWallpaperPicker() {
@@ -816,6 +951,10 @@ public class MainActivity extends Activity {
 
 class AppConfig {
     static final String PREFS = "theme_config";
+    // Only the needle-felt (knitted) collection exists on R2.
+    static final String ONLY_STYLE = "knitted";
+    // Only the person collection exists on R2.
+    static final String ONLY_CHARACTER = "person";
     static final String DEFAULT_THEME_SERVER_URL = "https://amigurumi-weather-theme-server.wemmei0130.workers.dev";
     static final int DEFAULT_UPDATE_MINUTES = 30;
     static final String KEY_WEATHER_BACKEND_URL = "weather_backend_url";
@@ -830,6 +969,17 @@ class AppConfig {
     static final String KEY_LAST_SCENE_KEY = "last_scene_key";
     static final String KEY_LAST_SERVER_FILE = "last_server_file";
     static final String KEY_LAST_SYNC_MS = "last_sync_ms";
+    static final String KEY_LAST_DOWNLOAD_MS = "last_download_ms";
+    static final String KEY_LAST_BACKGROUND_MS = "last_background_ms";
+    static final String KEY_LAST_BACKGROUND_RESULT = "last_background_result";
+    static final String KEY_LAST_IMAGE_HASH = "last_image_hash";
+    static final String KEY_APPLIED_FILE = "applied_file";
+    static final String KEY_APPLIED_ID = "applied_wallpaper_id";
+    static final String KEY_CITY_LOCAL = "last_city_local";
+    static final String KEY_CITY_ENGLISH = "last_city_english";
+    static final String KEY_CITY_COUNTRY = "last_city_country";
+    static final String KEY_CITY_LAT = "last_city_lat";
+    static final String KEY_CITY_LON = "last_city_lon";
     static final String KEY_DYNAMIC_ENABLED = "dynamic_enabled";
     static final String KEY_WALLPAPER_MODE = "wallpaper_mode";
     static final String WALLPAPER_MODE_STATIC = "static";
@@ -997,7 +1147,14 @@ class ServerWallpaperClient {
         return lastNotModified;
     }
 
+    private static final long REDOWNLOAD_MS = 24L * 60L * 60L * 1000L;
+
     static Bitmap fetchOrCreate(Context context, WeatherScene scene) {
+        return fetchOrCreate(context, scene, false);
+    }
+
+    /** reuse: keep the stored image when the server still names the same file (saves mobile data). */
+    static synchronized Bitmap fetchOrCreate(Context context, WeatherScene scene, boolean reuse) {
         try {
             lastError = "";
             lastNotModified = false;
@@ -1015,8 +1172,8 @@ class ServerWallpaperClient {
                 + "&weather=" + enc(scene.weather)
                 + "&period=" + enc(scene.timePeriod)
                 + "&serverWeather=1"
-                + "&character=" + enc(prefs.getString(AppConfig.KEY_CHARACTER, "person"))
-                + "&style=" + enc(prefs.getString(AppConfig.KEY_STYLE, "knitted"))
+                + "&character=" + enc(AppConfig.ONLY_CHARACTER)
+                + "&style=" + enc(AppConfig.ONLY_STYLE)
                 + "&tempMin=" + scene.tempMin
                 + "&tempMax=" + scene.tempMax
                 + "&landmarks=" + enc(join(scene.landmarks));
@@ -1028,8 +1185,18 @@ class ServerWallpaperClient {
             String fileName = response.optString("file_name", "");
             String imageUrl = response.optString("image_url", "");
             Bitmap bitmap = null;
+            int imageHash = 0;
+            if (reuse && !fileName.isEmpty() && fileName.equals(prefs.getString(AppConfig.KEY_LAST_SERVER_FILE, ""))
+                && System.currentTimeMillis() - prefs.getLong(AppConfig.KEY_LAST_DOWNLOAD_MS, 0L) < REDOWNLOAD_MS) {
+                bitmap = WallpaperStore.load(context);
+                if (bitmap != null) {
+                    prefs.edit().putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(context, scene)).apply();
+                    return bitmap;
+                }
+            }
             if (!imageUrl.isEmpty()) {
                 byte[] bytes = Http.getBytes(new URL(imageUrl), null);
+                imageHash = Arrays.hashCode(bytes);
                 bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
             }
             if (bitmap == null) {
@@ -1040,6 +1207,8 @@ class ServerWallpaperClient {
             prefs.edit()
                 .putString(AppConfig.KEY_LAST_SCENE_KEY, SceneKeys.forContext(context, scene))
                 .putString(AppConfig.KEY_LAST_SERVER_FILE, fileName)
+                .putInt(AppConfig.KEY_LAST_IMAGE_HASH, imageHash)
+                .putLong(AppConfig.KEY_LAST_DOWNLOAD_MS, System.currentTimeMillis())
                 .apply();
             return bitmap;
         } catch (NotModifiedException notModified) {
@@ -1083,24 +1252,88 @@ class ServerWallpaperClient {
 class SceneResolver {
     static WeatherScene resolve(Context context) throws Exception {
         SharedPreferences prefs = context.getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
-        if (prefs.getBoolean(AppConfig.KEY_USE_CUSTOM, false)) {
-            CityInfo city = CityDatabase.forName(prefs.getString(AppConfig.KEY_CUSTOM_CITY, "Kaohsiung"));
-            return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, city.latitude, city.longitude)));
-        }
-
-        Location location = findBestLocation(context);
-        CityInfo city = reverseGeocode(context, location);
-        return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, location.getLatitude(), location.getLongitude())));
+        if (RegionLock.isLocked(context)) return resolveLocked(context);
+        CityInfo city = currentCity(context);
+        return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, city.latitude, city.longitude)));
     }
 
-    private static Location findBestLocation(Context context) {
+    /**
+     * The city of the current position. Android hides the location from background syncs, so they
+     * use the city remembered from the last time the app was open instead of the default one.
+     */
+    private static CityInfo currentCity(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
+        Location location = findRealLocation(context);
+        if (location != null) {
+            CityInfo city = reverseGeocode(context, location);
+            if (city != null) {
+                prefs.edit()
+                    .putString(AppConfig.KEY_CITY_LOCAL, city.cityLocal)
+                    .putString(AppConfig.KEY_CITY_ENGLISH, city.cityEnglish)
+                    .putString(AppConfig.KEY_CITY_COUNTRY, city.country)
+                    .putFloat(AppConfig.KEY_CITY_LAT, (float) city.latitude)
+                    .putFloat(AppConfig.KEY_CITY_LON, (float) city.longitude)
+                    .apply();
+                return city;
+            }
+        }
+        String saved = prefs.getString(AppConfig.KEY_CITY_LOCAL, null);
+        if (saved != null) {
+            return new CityInfo(saved, prefs.getString(AppConfig.KEY_CITY_ENGLISH, saved),
+                prefs.getString(AppConfig.KEY_CITY_COUNTRY, "Taiwan"),
+                prefs.getFloat(AppConfig.KEY_CITY_LAT, 0f), prefs.getFloat(AppConfig.KEY_CITY_LON, 0f));
+        }
+        return CityDatabase.forName("Kaohsiung");
+    }
+
+    /** Asks for a fresh fix when the last known one is missing or old. Only works while the app is open. */
+    static void refreshLocation(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || (RegionLock.isLocked(context)
+            && RegionLock.lockedRegion(context) != null)) return;
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
+        Location known = findRealLocation(context);
+        if (known != null && System.currentTimeMillis() - known.getTime() < 10L * 60L * 1000L) return;
+        LocationManager manager = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
+        String provider = manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            ? LocationManager.NETWORK_PROVIDER : LocationManager.GPS_PROVIDER;
+        android.os.CancellationSignal cancel = new android.os.CancellationSignal();
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            manager.getCurrentLocation(provider, cancel, Runnable::run, fix -> {
+                freshFix = fix != null ? fix : freshFix;
+                latch.countDown();
+            });
+            if (!latch.await(10, java.util.concurrent.TimeUnit.SECONDS)) cancel.cancel();
+        } catch (InterruptedException interrupted) {
+            cancel.cancel();
+            Thread.currentThread().interrupt();
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            // Keep the last known location.
+        }
+    }
+
+    /** Free Play tier: the first real GPS fix picks the region, after that GPS is no longer used. */
+    private static WeatherScene resolveLocked(Context context) throws Exception {
+        TaiwanRegions.Region region = RegionLock.lockedRegion(context);
+        if (region == null) {
+            Location location = findRealLocation(context);
+            CityInfo located = location != null ? reverseGeocode(context, location) : null;
+            if (located != null) region = RegionLock.lockFrom(context, located);
+        }
+        CityInfo city = region != null ? region.toCityInfo() : CityDatabase.forName("Kaohsiung");
+        return applyLanguage(context, SceneFactory.create(city, fetchWeather(context, city.latitude, city.longitude)));
+    }
+
+    private static volatile Location freshFix;
+
+    private static Location findRealLocation(Context context) {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
             && context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            return CityDatabase.forName("Kaohsiung").toLocation();
+            return null;
         }
 
         LocationManager manager = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
-        Location best = null;
+        Location best = freshFix;
         for (String provider : manager.getProviders(true)) {
             try {
                 Location candidate = manager.getLastKnownLocation(provider);
@@ -1110,9 +1343,10 @@ class SceneResolver {
             } catch (SecurityException ignored) {
             }
         }
-        return best != null ? best : CityDatabase.forName("Kaohsiung").toLocation();
+        return best;
     }
 
+    /** Null when the geocoder is unavailable, so a lookup failure never looks like a move to another city. */
     private static CityInfo reverseGeocode(Context context, Location location) {
         Address address = null;
         try {
@@ -1121,19 +1355,19 @@ class SceneResolver {
             if (addresses != null && !addresses.isEmpty()) address = addresses.get(0);
         } catch (Exception ignored) {
         }
+        if (address == null) return null;
         String country = normalizeCountry(address);
-        String cityLocal = "Kaohsiung";
-        if (address != null) {
-            if ("Taiwan".equals(country)) {
-                if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
-                else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
-                else if (address.getLocality() != null) cityLocal = address.getLocality();
-            } else {
-                if (address.getLocality() != null) cityLocal = address.getLocality();
-                else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
-                else if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
-            }
+        String cityLocal = null;
+        if ("Taiwan".equals(country)) {
+            if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
+            else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
+            else if (address.getLocality() != null) cityLocal = address.getLocality();
+        } else {
+            if (address.getLocality() != null) cityLocal = address.getLocality();
+            else if (address.getSubAdminArea() != null) cityLocal = address.getSubAdminArea();
+            else if (address.getAdminArea() != null) cityLocal = address.getAdminArea();
         }
+        if (cityLocal == null) return null;
         return new CityInfo(cityLocal, EnglishCityNames.toEnglish(cityLocal), country, location.getLatitude(), location.getLongitude());
     }
 
@@ -1226,8 +1460,8 @@ class WeatherScene {
 class SceneKeys {
     static String forContext(Context context, WeatherScene scene) {
         SharedPreferences prefs = context.getSharedPreferences(AppConfig.PREFS, Context.MODE_PRIVATE);
-        String character = prefs.getString(AppConfig.KEY_CHARACTER, "person");
-        String style = prefs.getString(AppConfig.KEY_STYLE, "knitted");
+        String character = AppConfig.ONLY_CHARACTER;
+        String style = AppConfig.ONLY_STYLE;
         return scene.sceneKey() + "|" + character + "|" + style;
     }
 }
@@ -1245,14 +1479,6 @@ class CityInfo {
         this.country = country;
         this.latitude = latitude;
         this.longitude = longitude;
-    }
-
-    Location toLocation() {
-        Location location = new Location(LocationManager.NETWORK_PROVIDER);
-        location.setLatitude(latitude);
-        location.setLongitude(longitude);
-        location.setTime(System.currentTimeMillis());
-        return location;
     }
 }
 
@@ -1441,6 +1667,8 @@ class CityDatabase {
     }
 
     static CityInfo forName(String raw) {
+        TaiwanRegions.Region region = TaiwanRegions.match(raw);
+        if (region != null) return region.toCityInfo();
         String key = raw == null ? "" : raw.trim().toLowerCase(Locale.US);
         CityInfo city = DATA.get(key);
         if (city != null) return city;
@@ -1553,6 +1781,8 @@ class EnglishCityNames {
     static String toEnglish(String cityLocal) {
         String mapped = DATA.get(cityLocal);
         if (mapped != null) return mapped;
+        TaiwanRegions.Region region = TaiwanRegions.match(cityLocal);
+        if (region != null) return region.key;
         if (cityLocal == null || cityLocal.trim().isEmpty()) return "Kaohsiung";
         return cityLocal.replace(" City", "").trim();
     }
