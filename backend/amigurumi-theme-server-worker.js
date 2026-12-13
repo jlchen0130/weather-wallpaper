@@ -18,6 +18,10 @@ const ADVERSE_WEATHERS = new Set([
   "thunder_shower", "thunderstorm", "heatwave", "cold_wave"
 ]);
 
+const RAIN_WEATHER = new Set(["light_rain", "heavy_rain", "thunder_shower", "thunderstorm"]);
+const CWA_GAUGE_KM = 10;
+const CWA_SKY_KM = 50;
+
 // County/city centres used for the keyless weather lookup of wallpaper requests.
 const CITY_COORDINATES = {
   Taipei: [25.04, 121.56], NewTaipei: [25.01, 121.47], Keelung: [25.13, 121.74],
@@ -328,14 +332,112 @@ async function completeScene(scene, url, env) {
 }
 
 async function fetchServerWeather(scene, url, env) {
-  return await fetchOpenWeather(scene, url, env) || await fetchKeylessSceneWeather(scene, url);
-}
-
-async function fetchKeylessSceneWeather(scene, url) {
   const [lat, lon] = url.searchParams.has("lat") && url.searchParams.has("lon")
     ? [url.searchParams.get("lat"), url.searchParams.get("lon")]
     : CITY_COORDINATES[scene.city] || [];
-  return (await fetchOpenMeteo(lat, lon))?.weather || "";
+  const observed = await fetchCwaObservation(lat, lon, env);
+  if (observed?.weather) return observed.weather;
+  const estimated = await fetchOpenWeather(scene, url, env) || (await fetchOpenMeteo(lat, lon))?.weather || "";
+  return withoutFalseRain(estimated, observed);
+}
+
+/** A forecast model may report rain that the nearby rain gauges do not see. */
+function withoutFalseRain(weather, observed) {
+  return observed?.dry && RAIN_WEATHER.has(weather) ? "partly_cloudy" : weather;
+}
+
+/**
+ * Measured weather from the Central Weather Administration (Taiwan), or null when there is no key or
+ * no usable station. Rain comes from the nearest rain gauges, the sky from the nearest staffed station.
+ * Whole datasets are downloaded and matched here, so the user's position is never sent out.
+ */
+async function fetchCwaObservation(lat, lon, env) {
+  const latitude = Number.parseFloat(lat);
+  const longitude = Number.parseFloat(lon);
+  if (!env.CWA_API_KEY || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  const [gauges, stations] = await Promise.all([
+    fetchCwaStations("O-A0002-001", { RainfallElement: "Past10Min,Past1hr" }, env),
+    fetchCwaStations("O-A0003-001", { WeatherElement: "Weather" }, env)
+  ]);
+  const nearGauges = nearestStations(gauges, latitude, longitude, CWA_GAUGE_KM,
+    (station) => cwaRainfall(station.RainfallElement?.Past10Min?.Precipitation) !== null).slice(0, 3);
+  const nearStation = nearestStations(stations, latitude, longitude, CWA_SKY_KM,
+    (station) => cwaSky(station.WeatherElement?.Weather))[0];
+  const observedSky = cwaSky(nearStation?.station.WeatherElement.Weather);
+  if (!nearGauges.length) return observedSky ? { weather: observedSky, dry: false } : null;
+
+  // The median ignores one broken gauge or one very local drop.
+  const median = (read) => nearGauges.map(({ station }) => read(station.RainfallElement))
+    .sort((a, b) => a - b)[Math.floor((nearGauges.length - 1) / 2)];
+  const tenMinutes = median((rain) => cwaRainfall(rain.Past10Min?.Precipitation) ?? 0);
+  const oneHour = median((rain) => cwaRainfall(rain.Past1hr?.Precipitation) ?? 0);
+  if (tenMinutes > 0) {
+    if (["thunder_shower", "thunderstorm"].includes(observedSky)) return { weather: observedSky, dry: false };
+    return { weather: tenMinutes >= 5 || oneHour >= 20 ? "heavy_rain" : "light_rain", dry: false };
+  }
+  // Dry here, even if it rains at the staffed station further away.
+  return { weather: RAIN_WEATHER.has(observedSky) ? "partly_cloudy" : observedSky, dry: true };
+}
+
+async function fetchCwaStations(dataset, fields, env) {
+  try {
+    const api = new URL(`https://opendata.cwa.gov.tw/api/v1/rest/datastore/${dataset}`);
+    api.searchParams.set("Authorization", env.CWA_API_KEY);
+    for (const [name, value] of Object.entries({ ...fields, GeoInfo: "Coordinates" })) api.searchParams.set(name, value);
+    const response = await fetch(api, {
+      signal: AbortSignal.timeout(8000),
+      cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 300, "400-599": 0 } }
+    });
+    if (!response.ok) {
+      console.log(JSON.stringify({ level: "warn", event: "cwa_failed", dataset, status: response.status }));
+      return [];
+    }
+    const stations = (await response.json())?.records?.Station;
+    return Array.isArray(stations) ? stations : [];
+  } catch (error) {
+    // Only the error name: the message could contain the request URL and with it the key.
+    console.log(JSON.stringify({ level: "warn", event: "cwa_exception", dataset, name: error?.name || "Error" }));
+    return [];
+  }
+}
+
+function nearestStations(stations, latitude, longitude, maxKm, usable) {
+  const oldest = Date.now() - 90 * 60 * 1000;
+  return stations.flatMap((station) => {
+    const coordinates = station.GeoInfo?.Coordinates || [];
+    const point = coordinates.find((item) => item.CoordinateName === "WGS84") || coordinates[0];
+    const north = (Number(point?.StationLatitude) - latitude) * 111;
+    const east = (Number(point?.StationLongitude) - longitude) * 111 * Math.cos(latitude * Math.PI / 180);
+    const km = Math.hypot(north, east);
+    return km <= maxKm && Date.parse(station.ObsTime?.DateTime) >= oldest && usable(station) ? [{ station, km }] : [];
+  }).sort((a, b) => a.km - b.km)
+    // Some sites are listed twice; count each once.
+    .filter(({ station }, index, all) => !station.StationName
+      || all.findIndex((other) => other.station.StationName === station.StationName) === index);
+}
+
+/** Millimetres, or null when missing. "T" is a trace and -98 means no rain in the last hours. */
+function cwaRainfall(value) {
+  if (value === "T") return 0;
+  const amount = Number.parseFloat(value);
+  if (amount === -98 || amount === -998) return 0;
+  return amount >= 0 ? amount : null;
+}
+
+/** Observed description such as "多雲" or "陰有雷雨" -> canonical wallpaper weather. */
+function cwaSky(text) {
+  const value = String(text || "");
+  if (/大雷雨|雹/.test(value)) return "thunderstorm";
+  if (/雷雨/.test(value)) return "thunder_shower";
+  if (/大雨|豪雨/.test(value)) return "heavy_rain";
+  if (/雨/.test(value)) return "light_rain";
+  if (/雪/.test(value)) return "cold_wave";
+  if (/霧/.test(value)) return "fog";
+  if (/霾/.test(value)) return "haze";
+  if (/陰/.test(value)) return "overcast";
+  if (/多雲/.test(value)) return "partly_cloudy";
+  if (/晴/.test(value)) return "sunny";
+  return "";
 }
 
 /**
@@ -578,6 +680,7 @@ async function serveR2File(url, env) {
 }
 
 async function weatherCompatibilityResponse(url, env) {
+  const observed = await fetchCwaObservation(url.searchParams.get("lat"), url.searchParams.get("lon"), env);
   if (env.OPENWEATHER_API_KEY) {
     try {
       const api = new URL("https://api.openweathermap.org/data/2.5/weather");
@@ -589,7 +692,8 @@ async function weatherCompatibilityResponse(url, env) {
       const body = await response.json();
       if (response.ok) {
         return json({
-          weather: normalizeWeather(body?.weather?.[0]?.main || DEFAULT_WEATHER),
+          weather: observed?.weather
+            || withoutFalseRain(normalizeWeather(body?.weather?.[0]?.main || DEFAULT_WEATHER), observed),
           temp_min: body?.main?.temp_min ?? 27,
           temp_max: body?.main?.temp_max ?? 32,
           city: body?.name || "",
@@ -603,7 +707,7 @@ async function weatherCompatibilityResponse(url, env) {
   const current = await fetchOpenMeteo(url.searchParams.get("lat"), url.searchParams.get("lon"));
   if (current) {
     return json({
-      weather: current.weather,
+      weather: observed?.weather || withoutFalseRain(current.weather, observed),
       temp_min: current.tempMin,
       temp_max: current.tempMax,
       city: "",
@@ -611,7 +715,7 @@ async function weatherCompatibilityResponse(url, env) {
     });
   }
   return json({
-    weather: DEFAULT_WEATHER,
+    weather: observed?.weather || DEFAULT_WEATHER,
     temp_min: 27,
     temp_max: 32,
     city: "",

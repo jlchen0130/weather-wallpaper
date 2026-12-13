@@ -382,3 +382,58 @@ test("weather endpoint reports live weather with rounded coordinates and survive
   t.mock.method(globalThis, "fetch", async () => new Response("busy", { status: 429 }));
   assert.equal((await (await worker.fetch(request(), testEnv(), executionContext())).json()).weather, "cloudy");
 });
+
+test("measured rain gauges and station sky override the forecast model", async (t) => {
+  const at = (km, minutesAgo = 10) => ({
+    ObsTime: { DateTime: new Date(Date.now() - minutesAgo * 60000).toISOString() },
+    GeoInfo: { Coordinates: [{ CoordinateName: "WGS84", StationLatitude: String(22.63 + km / 111), StationLongitude: "120.30" }] }
+  });
+  const gauge = (km, ten, hour = ten, age) => ({ ...at(km, age), RainfallElement: {
+    Past10Min: { Precipitation: ten }, Past1hr: { Precipitation: hour } } });
+  const sky = (km, Weather, age) => ({ ...at(km, age), WeatherElement: { Weather } });
+  const cases = [
+    ["dry gauges beat modelled rain", [gauge(1, "0.0"), gauge(2, "0.0"), gauge(3, "0.0")], [sky(5, "多雲")], 80, "partly_cloudy"],
+    ["dry here, rain at the far station", [gauge(1, "0.0")], [sky(30, "陰有雨")], 80, "partly_cloudy"],
+    ["dry gauges without any sky station", [gauge(1, "-98")], [], 95, "partly_cloudy"],
+    ["dry gauges keep a dry forecast", [gauge(1, "0.0")], [], 0, "sunny"],
+    ["clear sky", [gauge(1, "0.0")], [sky(5, "晴")], 80, "sunny"],
+    ["one faulty gauge is outvoted", [gauge(1, "9.0"), gauge(2, "0.0"), gauge(3, "0.0")], [sky(5, "晴")], 0, "sunny"],
+    ["a site listed twice counts once", [{ ...gauge(1, "3.0"), StationName: "A" }, { ...gauge(1, "3.0"), StationName: "A" },
+      { ...gauge(2, "0.0"), StationName: "B" }, { ...gauge(3, "0.0"), StationName: "C" }], [sky(5, "晴")], 0, "sunny"],
+    ["light rain missed by the model", [gauge(1, "0.5"), gauge(2, "1.0"), gauge(3, "0.0")], [sky(5, "陰")], 0, "light_rain"],
+    ["heavy rain", [gauge(1, "8.0", "30.0")], [sky(5, "陰有雨")], 0, "heavy_rain"],
+    ["thunder", [gauge(1, "2.0")], [sky(5, "陰有雷雨")], 0, "thunder_shower"],
+    ["missing, stale and distant data fall back", [gauge(1, "-99"), gauge(2, "3.0", "3.0", 200), gauge(40, "3.0")],
+      [sky(5, "-99"), sky(80, "陰有雨")], 0, "sunny"],
+    ["no data at all falls back", [], [], 80, "light_rain"]
+  ];
+  for (const [name, gauges, stations, code, expected] of cases) {
+    t.mock.method(globalThis, "fetch", async (value) => {
+      const api = new URL(value);
+      if (api.hostname !== "opendata.cwa.gov.tw") {
+        return Response.json({ current: { weather_code: code, temperature_2m: 25 } });
+      }
+      assert.equal(api.searchParams.get("Authorization"), "local-test-key");
+      assert.ok(!api.search.includes("22.6"));
+      return Response.json({ records: { Station: api.pathname.endsWith("O-A0002-001") ? gauges : stations } });
+    });
+    const response = await worker.fetch(new Request("https://example.test/?lat=22.63&lon=120.30&units=metric"),
+      { ...testEnv(), CWA_API_KEY: "local-test-key" }, executionContext());
+    assert.equal((await response.json()).weather, expected, name);
+    t.mock.restoreAll();
+  }
+});
+
+test("a measurement outage falls back and never logs the key", async (t) => {
+  const logs = [];
+  t.mock.method(console, "log", (line) => logs.push(line));
+  t.mock.method(globalThis, "fetch", async (value) => {
+    if (new URL(value).hostname === "opendata.cwa.gov.tw") throw new Error(`failed: ${value}`);
+    return Response.json({ current: { weather_code: 0, temperature_2m: 25 } });
+  });
+  const response = await worker.fetch(new Request("https://example.test/?lat=22.63&lon=120.30&units=metric"),
+    { ...testEnv(), CWA_API_KEY: "local-test-key" }, executionContext());
+  assert.equal((await response.json()).weather, "sunny");
+  assert.ok(logs.some((line) => line.includes("cwa_exception")));
+  assert.ok(!logs.join().includes("local-test-key"));
+});

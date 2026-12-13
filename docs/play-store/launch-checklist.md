@@ -10,7 +10,8 @@
 
 ## 天氣資料來源（上架前必做）
 
-- 目前 Worker 用免金鑰的 Open-Meteo，免費方案只限非商業用途。有內購的版本上架前，要改用 OpenWeather（申請金鑰後設定 Worker 的 `OPENWEATHER_API_KEY`，設好就自動優先使用）或 Open-Meteo 付費方案，並依授權標示資料來源。
+- Worker 優先使用中央氣象署實測資料（`CWA_API_KEY`），依開放資料授權需標示「資料來源：交通部中央氣象署」。
+- 氣象署無資料時的備援是免金鑰的 Open-Meteo，免費方案只限非商業用途。有內購的版本上架前，要改用 OpenWeather（申請金鑰後設定 Worker 的 `OPENWEATHER_API_KEY`，設好就自動優先使用）或 Open-Meteo 付費方案，並依授權標示資料來源。
 
 ## 上架金鑰（使用者自己做）
 

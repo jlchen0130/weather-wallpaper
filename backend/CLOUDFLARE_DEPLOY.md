@@ -27,6 +27,7 @@ npx.cmd wrangler secret put MANUAL_UPLOAD_TOKEN
 選用：
 
 ```powershell
+npx.cmd wrangler secret put CWA_API_KEY
 npx.cmd wrangler secret put OPENWEATHER_API_KEY
 npx.cmd wrangler secret put TELEGRAM_BOT_TOKEN
 npx.cmd wrangler secret put TELEGRAM_CHAT_ID

@@ -32,5 +32,6 @@ wallpaper/knitted/cat/none_Kaohsiung_cat_sunrise_sunny.png
 The Worker validates the upload token, PNG MIME type, PNG signature and 12 MiB size limit before writing to R2. Existing matching PNG files are reused without a daily-expiration requirement.
 
 Lookup prefers the current festival asset and falls back to the matching `none` asset when the festival asset is absent. Older non-knitted-person collections may also use their legacy `rainy`, `thunder`, and combined city/county keys; the qualified knitted-person collection never falls back to those obsolete combinations.
-- Weather comes from OpenWeather when `OPENWEATHER_API_KEY` is set, otherwise from Open-Meteo (no key; its free tier is for non-commercial use, so set the key before the Google Play launch).
+- With `CWA_API_KEY` set, weather is measured data from the Central Weather Administration: rain from the three nearest rain gauges (10 km), sky from the nearest station. The sources below are only the fallback.
+- Fallback weather comes from OpenWeather when `OPENWEATHER_API_KEY` is set, otherwise from Open-Meteo (no key; its free tier is for non-commercial use, so set the key before the Google Play launch).
 - `light_rain` lookups use the same-period `heavy_rain` image while R2 has no `light_rain` images.
