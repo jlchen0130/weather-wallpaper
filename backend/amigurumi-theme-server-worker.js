@@ -13,6 +13,22 @@ const CANONICAL_WEATHERS = new Set([
   "typhoon", "fog", "haze", "strong_wind", "thunder_shower", "thunderstorm",
   "heatwave", "cold_wave"
 ]);
+const ADVERSE_WEATHERS = new Set([
+  "heavy_rain", "typhoon", "fog", "haze", "strong_wind",
+  "thunder_shower", "thunderstorm", "heatwave", "cold_wave"
+]);
+
+// County/city centres used for the keyless weather lookup of wallpaper requests.
+const CITY_COORDINATES = {
+  Taipei: [25.04, 121.56], NewTaipei: [25.01, 121.47], Keelung: [25.13, 121.74],
+  Taoyuan: [24.99, 121.30], HsinchuCity: [24.81, 120.97], HsinchuCounty: [24.83, 121.01],
+  Miaoli: [24.56, 120.82], Taichung: [24.15, 120.67], Changhua: [24.08, 120.54],
+  Nantou: [23.91, 120.68], Yunlin: [23.71, 120.43], ChiayiCity: [23.48, 120.45],
+  ChiayiCounty: [23.46, 120.29], Tainan: [23.00, 120.23], Kaohsiung: [22.63, 120.30],
+  Pingtung: [22.67, 120.49], Yilan: [24.76, 121.75], Hualien: [23.99, 121.60],
+  Taitung: [22.76, 121.14], Penghu: [23.57, 119.58], Kinmen: [24.44, 118.32],
+  Lienchiang: [26.15, 119.95]
+};
 
 const TAIWAN_CITY_ALIASES = {
   taipei: "Taipei",
@@ -176,10 +192,37 @@ export default {
 async function wallpaperResponse(request, env) {
   assertBinding(env.WALLPAPER_BUCKET, "WALLPAPER_BUCKET");
   const url = new URL(request.url);
-  const scene = await completeScene(parseClientScene(url), url, env);
-  for (const candidate of wallpaperCandidates(scene)) {
-    const objectKey = buildWallpaperKey(candidate, "png");
-    if (await env.WALLPAPER_BUCKET.get(objectKey)) return wallpaperJson(url, candidate, objectKey, true);
+  const scene = normalizeKnittedPersonWeather(await completeScene(parseClientScene(url), url, env));
+  const requestedPeriod = scene.period;
+  scene.period = wallpaperPeriod(scene);
+  const objectKey = buildWallpaperKey(scene, "png");
+  const cached = await env.WALLPAPER_BUCKET.get(objectKey);
+
+  if (cached) return wallpaperJson(url, scene, objectKey, true);
+  if (scene.festival !== "none") {
+    const baseScene = { ...scene, festival: "none" };
+    const baseKey = buildWallpaperKey(baseScene, "png");
+    if (await env.WALLPAPER_BUCKET.get(baseKey)) return wallpaperJson(url, baseScene, baseKey, true);
+  }
+  if (scene.style === "knitted" && scene.character === "person" && ADVERSE_WEATHERS.has(scene.weather)) {
+    // Transitional fallback: four-period adverse assets replace the old all_day
+    // ones, but cities whose four-period set is not qualified yet keep serving
+    // the legacy all_day PNG until the replacement is uploaded.
+    for (const festival of new Set([scene.festival, "none"])) {
+      const legacyScene = { ...scene, festival, period: "all_day" };
+      const legacyKey = buildWallpaperKeyForPeriod(legacyScene, "all_day", "png");
+      if (await env.WALLPAPER_BUCKET.get(legacyKey)) return wallpaperJson(url, legacyScene, legacyKey, true);
+    }
+  }
+  if (scene.style === "knitted" && scene.character === "person" && scene.weather === "light_rain") {
+    // R2 has no light_rain images; without this the phone would keep the pre-rain wallpaper.
+    for (const period of [adverseWeatherPeriod(scene.period === "all_day" ? requestedPeriod : scene.period), "all_day"]) {
+      for (const festival of new Set([scene.festival, "none"])) {
+        const rainScene = { ...scene, festival, period, weather: "heavy_rain" };
+        const rainKey = buildWallpaperKeyForPeriod(rainScene, period, "png");
+        if (await env.WALLPAPER_BUCKET.get(rainKey)) return wallpaperJson(url, rainScene, rainKey, true);
+      }
+    }
   }
   if (scene.style !== "knitted" || scene.character !== "person") {
     const legacyWeather = {
@@ -232,6 +275,14 @@ async function adminUploadResponse(request, env) {
   if (!Number.isFinite(image.size) || image.size <= 0) return json({ error: "PNG file is empty" }, 400);
   if (image.size > MANUAL_UPLOAD_MAX_BYTES) return json({ error: "PNG upload exceeds the 12 MiB limit" }, 413);
 
+  const requestedWeather = normalizeWeather(form.get("weather") || DEFAULT_WEATHER);
+  const requestedPeriod = normalizePeriod(form.get("period") || DEFAULT_PERIOD);
+  const requestedCharacter = normalizeCharacter(form.get("character") || form.get("char") || DEFAULT_CHARACTER);
+  const requestedStyle = normalizeStyle(form.get("style") || DEFAULT_STYLE);
+  if (requestedStyle === "knitted" && requestedCharacter === "person"
+    && ADVERSE_WEATHERS.has(requestedWeather) && requestedPeriod === "all_day") {
+    return json({ error: "Adverse knitted/person uploads require morning, afternoon, sunset, or midnight." }, 400);
+  }
   const scene = parseAdminScene(form);
   const objectKey = buildWallpaperKey(scene, "png");
   const bytes = await image.arrayBuffer();
@@ -277,6 +328,71 @@ async function completeScene(scene, url, env) {
 }
 
 async function fetchServerWeather(scene, url, env) {
+  return await fetchOpenWeather(scene, url, env) || await fetchKeylessSceneWeather(scene, url);
+}
+
+async function fetchKeylessSceneWeather(scene, url) {
+  const [lat, lon] = url.searchParams.has("lat") && url.searchParams.has("lon")
+    ? [url.searchParams.get("lat"), url.searchParams.get("lon")]
+    : CITY_COORDINATES[scene.city] || [];
+  return (await fetchOpenMeteo(lat, lon))?.weather || "";
+}
+
+/**
+ * Current weather without an API key. Coordinates are rounded to 0.1 degree so a user's exact
+ * position never leaves this Worker, and responses are cached at the edge for ten minutes.
+ * Returns null on any failure.
+ */
+async function fetchOpenMeteo(lat, lon) {
+  const latitude = Number.parseFloat(lat);
+  const longitude = Number.parseFloat(lon);
+  if (!(Math.abs(latitude) <= 90) || !(Math.abs(longitude) <= 180)) return null;
+  try {
+    const api = new URL("https://api.open-meteo.com/v1/forecast");
+    api.searchParams.set("latitude", latitude.toFixed(1));
+    api.searchParams.set("longitude", longitude.toFixed(1));
+    api.searchParams.set("current", "temperature_2m,weather_code");
+    api.searchParams.set("daily", "temperature_2m_max,temperature_2m_min");
+    api.searchParams.set("timezone", "Asia/Taipei");
+    api.searchParams.set("forecast_days", "1");
+    const response = await fetch(api, {
+      signal: AbortSignal.timeout(8000),
+      cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 600, "400-599": 0 } }
+    });
+    if (!response.ok) {
+      console.log(JSON.stringify({ level: "warn", event: "open_meteo_failed", status: response.status }));
+      return null;
+    }
+    const body = await response.json();
+    const weather = wmoWeather(body?.current?.weather_code);
+    if (!weather) return null;
+    const temperature = body.current.temperature_2m;
+    return {
+      weather,
+      tempMin: body?.daily?.temperature_2m_min?.[0] ?? temperature ?? 27,
+      tempMax: body?.daily?.temperature_2m_max?.[0] ?? temperature ?? 32
+    };
+  } catch (error) {
+    console.log(JSON.stringify({ level: "warn", event: "open_meteo_exception", message: error?.message || String(error) }));
+    return null;
+  }
+}
+
+/** WMO weather interpretation code -> canonical wallpaper weather. */
+function wmoWeather(code) {
+  if (code === 0) return "sunny";
+  if (code === 1 || code === 2) return "partly_cloudy";
+  if (code === 3) return "overcast";
+  if (code === 45 || code === 48) return "fog";
+  if ([65, 67, 82].includes(code)) return "heavy_rain";
+  if (code >= 51 && code <= 67 || code === 80 || code === 81) return "light_rain";
+  if (code >= 71 && code <= 77 || code === 85 || code === 86) return "cold_wave";
+  if (code === 95) return "thunder_shower";
+  if (code === 96 || code === 99) return "thunderstorm";
+  return "";
+}
+
+async function fetchOpenWeather(scene, url, env) {
   if (!env.OPENWEATHER_API_KEY) return "";
   try {
     const api = new URL("https://api.openweathermap.org/data/2.5/weather");
@@ -333,32 +449,49 @@ function currentServerPeriod(date = new Date()) {
 }
 
 function buildWallpaperKey(scene, extension = "png") {
+  return buildWallpaperKeyForPeriod(scene, wallpaperPeriod(scene), extension);
+}
+
+function buildWallpaperKeyForPeriod(scene, period, extension = "png") {
   const fileName = [
     scene.festival,
     scene.city,
     scene.character,
-    scene.period,
+    period,
     scene.weather
   ].map(filenamePart).join("_");
   return `wallpaper/${filenamePart(scene.style)}/${filenamePart(scene.character)}/${fileName}.${filenamePart(extension)}`;
 }
 
-/**
- * Lookup order for one request: festival before basic, and within each the exact time-of-day
- * image before the all_day one. Knitted-person non-sunny weather started with all_day images
- * only; time-of-day images can now be added city by city and win as soon as they are on R2.
- */
-function wallpaperCandidates(scene) {
-  const periods = [scene.period];
-  if (scene.style === "knitted" && scene.character === "person" && scene.period !== "all_day"
-    && !["sunny", "partly_cloudy"].includes(scene.weather)) {
-    periods.push("all_day");
+function wallpaperPeriod(scene) {
+  if (scene.style !== "knitted" || scene.character !== "person") return scene.period;
+  if (ADVERSE_WEATHERS.has(scene.weather)) {
+    return adverseWeatherPeriod(scene.period);
   }
-  const candidates = [];
-  for (const festival of new Set([scene.festival, "none"])) {
-    for (const period of periods) candidates.push({ ...scene, festival, period });
+  if (scene.weather === "partly_cloudy") return adverseWeatherPeriod(scene.period);
+  return scene.weather === "sunny" ? scene.period : "all_day";
+}
+
+function normalizeKnittedPersonWeather(scene) {
+  if (scene.style === "knitted" && scene.character === "person"
+    && ["cloudy", "overcast"].includes(scene.weather)) {
+    return { ...scene, weather: "partly_cloudy" };
   }
-  return candidates;
+  return scene;
+}
+
+function adverseWeatherPeriod(period) {
+  if (period === "sunrise" || period === "morning") return "morning";
+  if (period === "afternoon") return "afternoon";
+  if (period === "sunset") return "sunset";
+  if (period === "night" || period === "midnight") return "midnight";
+  // Legacy all_day requests resolve to the current four-period slot. The old
+  // all_day object key is intentionally no longer used for adverse weather.
+  const current = currentServerPeriod();
+  if (current === "sunrise" || current === "morning") return "morning";
+  if (current === "afternoon") return "afternoon";
+  if (current === "sunset") return "sunset";
+  return "midnight";
 }
 
 async function auditScheduledCoverage(event, env) {
@@ -375,15 +508,10 @@ async function auditScheduledCoverage(event, env) {
     for (const style of SUPPORTED_STYLES) {
       for (const character of SUPPORTED_CHARACTERS) {
         const scene = { city, weather, period, character, style, festival };
-        let found = false;
-        for (const candidate of wallpaperCandidates(scene)) {
-          if (await env.WALLPAPER_BUCKET.head(buildWallpaperKey(candidate, "png"))) {
-            found = true;
-            break;
-          }
-        }
-        if (found) available += 1;
-        else missing.push(buildWallpaperKey(scene, "png"));
+        const objectKey = buildWallpaperKey(scene, "png");
+        const object = await env.WALLPAPER_BUCKET.head(objectKey);
+        if (object) available += 1;
+        else missing.push(objectKey);
       }
     }
   }
@@ -472,6 +600,16 @@ async function weatherCompatibilityResponse(url, env) {
       console.log(JSON.stringify({ level: "warn", event: "openweather_failed", message: error.message }));
     }
   }
+  const current = await fetchOpenMeteo(url.searchParams.get("lat"), url.searchParams.get("lon"));
+  if (current) {
+    return json({
+      weather: current.weather,
+      temp_min: current.tempMin,
+      temp_max: current.tempMax,
+      city: "",
+      country: ""
+    });
+  }
   return json({
     weather: DEFAULT_WEATHER,
     temp_min: 27,
@@ -541,6 +679,13 @@ function normalizeCity(value) {
 function normalizeWeather(value) {
   const clean = String(value || DEFAULT_WEATHER).trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (CANONICAL_WEATHERS.has(clean)) return clean;
+  if (/(thunder[_ ]?shower|雷陣雨|雷阵雨)/i.test(clean)) return "thunder_shower";
+  if (/(thunder[_ ]?storm|雷暴|雷雨|雷電|雷电)/i.test(clean)) return "thunderstorm";
+  if (/(strong[_ ]?wind|gale|squall|強風|强风|烈風|烈风|大風|大风)/i.test(clean)) return "strong_wind";
+  if (/(heat[_ ]?wave|heatwave|熱浪|热浪)/i.test(clean)) return "heatwave";
+  if (/(cold[_ ]?wave|coldwave|寒流|寒潮)/i.test(clean)) return "cold_wave";
+  if (/(fog|霧|雾)/i.test(clean)) return "fog";
+  if (/(haze|smoke|dust|sand|霾|沙塵|沙尘|浮塵|浮尘|揚沙|扬沙)/i.test(clean)) return "haze";
   if (/(torrential|heavy|豪|暴|大雨)/i.test(clean) && /rain|雨/i.test(clean)) return "heavy_rain";
   if (/(typhoon|hurricane|cyclone|tropical[_\s]*storm|tornado|颱風|台风)/i.test(clean)) return "typhoon";
   if (/(thunder|storm|雷|閃電|闪电|hail|冰雹)/i.test(clean)) return "thunderstorm";
@@ -621,14 +766,15 @@ function safeSceneFromUrl(url) {
 function parseAdminScene(form) {
   const date = new Date(String(form.get("date") || ""));
   const festivalDate = Number.isNaN(date.getTime()) ? new Date() : date;
-  const scene = {
+  const scene = normalizeKnittedPersonWeather({
     city: normalizeCity(form.get("city") || form.get("cityLocal") || form.get("loc") || DEFAULT_CITY),
     weather: normalizeWeather(form.get("weather") || DEFAULT_WEATHER),
     period: normalizePeriod(form.get("period") || DEFAULT_PERIOD),
     character: normalizeCharacter(form.get("character") || form.get("char") || DEFAULT_CHARACTER),
     style: normalizeStyle(form.get("style") || DEFAULT_STYLE),
     festival: normalizeFestival(form.get("festival")) || detectFestival(festivalDate)
-  };
+  });
+  scene.period = wallpaperPeriod(scene);
   return scene;
 }
 

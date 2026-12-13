@@ -136,7 +136,8 @@ test("admin upload rejects oversized requests before multipart parsing", async (
   assert.equal(response.status, 413);
 });
 
-test("scheduled audit checks the sunrise PNG slots without creating objects", async () => {
+test("scheduled audit checks the sunrise PNG slots without creating objects", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
   const bucket = new MemoryR2();
   const ctx = executionContext();
   await worker.scheduled({
@@ -145,11 +146,10 @@ test("scheduled audit checks the sunrise PNG slots without creating objects", as
   }, testEnv(bucket), ctx);
   await Promise.all(ctx.promises);
 
-  // Each slot checks the sunrise image; knitted-person cloudy also falls back to all_day.
-  const sunriseKeys = bucket.headKeys.filter((key) => key.endsWith("_sunrise_cloudy.png"));
-  assert.equal(sunriseKeys.length, 20);
-  assert.ok(bucket.headKeys.every((key) => key.endsWith("_sunrise_cloudy.png")
-    || (key.includes("/knitted/person/") && key.endsWith("_all_day_cloudy.png"))));
+  assert.equal(bucket.headKeys.length, 20);
+  assert.ok(bucket.headKeys.every((key) => key.endsWith(
+    key.includes("/knitted/person/") ? "_all_day_cloudy.png" : "_sunrise_cloudy.png"
+  )));
   assert.deepEqual(bucket.putKeys, []);
 });
 
@@ -173,8 +173,10 @@ for (const weather of canonicalWeathers) {
     const upload = await worker.fetch(new Request("https://example.test/admin/upload",
       { method: "POST", body: form }), testEnv(bucket), executionContext());
     const uploaded = await upload.json();
-    const period = "morning";
-    const expected = `wallpaper/knitted/person/none_HsinchuCounty_person_${period}_${weather}.png`;
+    const canonicalWeather = ["cloudy", "overcast"].includes(weather) ? "partly_cloudy" : weather;
+    const period = ["cloudy", "overcast"].includes(weather) ? "morning"
+      : ["light_rain"].includes(weather) ? "all_day" : "morning";
+    const expected = `wallpaper/knitted/person/none_HsinchuCounty_person_${period}_${canonicalWeather}.png`;
     assert.equal(upload.status, 200);
     assert.equal(uploaded.object_key, expected);
     assert.equal(uploaded.period, period);
@@ -185,9 +187,9 @@ for (const weather of canonicalWeathers) {
     testEnv(bucket), executionContext());
     assert.equal(response.status, 200);
     const body = await response.json();
-    assert.equal(body.weather, weather);
+    assert.equal(body.weather, canonicalWeather);
     assert.equal(body.period, period);
-    assert.ok(body.object_key.endsWith(`_HsinchuCounty_person_${period}_${weather}.png`));
+    assert.ok(body.object_key.endsWith(`_HsinchuCounty_person_${period}_${canonicalWeather}.png`));
   });
 }
 
@@ -197,7 +199,7 @@ test("explicit all_day and distinct city/county aliases survive upload", async (
     const form = new FormData();
     form.set("token", "local-test-token");
     form.set("city", city);
-    form.set("weather", "torrential_rain");
+    form.set("weather", "light_rain");
     form.set("period", "all_day");
     form.set("festival", "none");
     form.set("image", new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])],
@@ -206,23 +208,76 @@ test("explicit all_day and distinct city/county aliases survive upload", async (
       { method: "POST", body: form }), testEnv(), executionContext());
     assert.equal(response.status, 200);
     assert.equal((await response.json()).object_key,
-      `wallpaper/knitted/person/none_${canonical}_person_all_day_heavy_rain.png`);
+      `wallpaper/knitted/person/none_${canonical}_person_all_day_light_rain.png`);
   }
 });
 
-test("time-of-day images win over all_day, which stays the fallback", async () => {
+test("adverse knitted/person uploads reject all_day and torrential rain maps to heavy_rain", async () => {
+  const send = async (period) => {
+    const form = new FormData();
+    form.set("token", "local-test-token");
+    form.set("city", "嘉義縣");
+    form.set("weather", "torrential_rain");
+    form.set("period", period);
+    form.set("festival", "none");
+    form.set("image", new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])],
+      { type: "image/png" }), "wallpaper.png");
+    return worker.fetch(new Request("https://example.test/admin/upload",
+      { method: "POST", body: form }), testEnv(), executionContext());
+  };
+  assert.equal((await send("all_day")).status, 400);
+  const ok = await send("night");
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).object_key,
+    "wallpaper/knitted/person/none_ChiayiCounty_person_midnight_heavy_rain.png");
+});
+
+test("adverse lookup prefers four-period assets and falls back to legacy all_day", async () => {
   const bucket = new MemoryR2();
-  const allDayKey = "wallpaper/knitted/person/none_Kaohsiung_person_all_day_cloudy.png";
-  const midnightKey = allDayKey.replace("_all_day_", "_midnight_");
-  bucket.objects.set(allDayKey, { body: new Uint8Array() });
-  const request = () => new Request(
-    "https://example.test/?city=Kaohsiung&weather=cloudy&period=midnight&festival=none");
-  let body = await (await worker.fetch(request(), testEnv(bucket), executionContext())).json();
-  assert.equal(body.object_key, allDayKey);
-  assert.equal(body.period, "all_day");
-  bucket.objects.set(midnightKey, { body: new Uint8Array() });
-  body = await (await worker.fetch(request(), testEnv(bucket), executionContext())).json();
-  assert.equal(body.object_key, midnightKey);
+  const legacyKey = "wallpaper/knitted/person/none_YunlinCounty_person_all_day_typhoon.png";
+  const fourKey = "wallpaper/knitted/person/none_YunlinCounty_person_sunset_typhoon.png";
+  const request = () => new Request("https://example.test/?city=YunlinCounty&weather=typhoon&period=sunset&festival=none");
+  let response = await worker.fetch(request(), testEnv(bucket), executionContext());
+  assert.equal(response.status, 304);
+  bucket.objects.set(legacyKey, { body: new Uint8Array() });
+  response = await worker.fetch(request(), testEnv(bucket), executionContext());
+  assert.equal((await response.json()).object_key, legacyKey);
+  bucket.objects.set(fourKey, { body: new Uint8Array() });
+  response = await worker.fetch(request(), testEnv(bucket), executionContext());
+  const body = await response.json();
+  assert.equal(body.object_key, fourKey);
+  assert.equal(body.period, "sunset");
+});
+
+test("partly cloudy lookup normalizes legacy sunrise and night to four periods", async () => {
+  const bucket = new MemoryR2();
+  const request = (period) => new Request(
+    `https://example.test/?city=Taipei&weather=partly_cloudy&period=${period}&festival=none`);
+  bucket.objects.set(
+    "wallpaper/knitted/person/none_Taipei_person_morning_partly_cloudy.png",
+    { body: new Uint8Array() });
+  bucket.objects.set(
+    "wallpaper/knitted/person/none_Taipei_person_midnight_partly_cloudy.png",
+    { body: new Uint8Array() });
+
+  let response = await worker.fetch(request("sunrise"), testEnv(bucket), executionContext());
+  assert.equal((await response.json()).object_key,
+    "wallpaper/knitted/person/none_Taipei_person_morning_partly_cloudy.png");
+  response = await worker.fetch(request("night"), testEnv(bucket), executionContext());
+  assert.equal((await response.json()).object_key,
+    "wallpaper/knitted/person/none_Taipei_person_midnight_partly_cloudy.png");
+});
+
+test("knitted person cloudy aliases use the four-period partly cloudy assets", async () => {
+  const bucket = new MemoryR2();
+  const key = "wallpaper/knitted/person/none_Kaohsiung_person_midnight_partly_cloudy.png";
+  bucket.objects.set(key, { body: new Uint8Array() });
+  const response = await worker.fetch(new Request(
+    "https://example.test/?city=Kaohsiung&weather=Cloudy&period=night&festival=none"),
+    testEnv(bucket), executionContext());
+  const body = await response.json();
+  assert.equal(body.object_key, key);
+  assert.equal(body.weather, "partly_cloudy");
   assert.equal(body.period, "midnight");
 });
 
@@ -235,7 +290,7 @@ test("festival assets are preferred and basic assets are the fallback", async (t
   }
   t.mock.method(globalThis, "Date", FestivalDate);
   const bucket = new MemoryR2();
-  const baseKey = "wallpaper/knitted/person/none_Taipei_person_all_day_heavy_rain.png";
+  const baseKey = "wallpaper/knitted/person/none_Taipei_person_midnight_heavy_rain.png";
   const festivalKey = baseKey.replace("none_", "national_day_");
   bucket.objects.set(baseKey, { body: new Uint8Array() });
   const request = () => new Request("https://example.test/?city=Taipei&weather=heavy_rain&period=night");
@@ -252,7 +307,13 @@ test("server weather codes select canonical cloudy, rain and thunder categories"
     [211, "thunderstorm"], [741, "fog"], [721, "haze"], [771, "strong_wind"]]) {
     const bucket = new MemoryR2();
     bucket.get = async (key) => {
-      assert.ok(key.endsWith(`_${weather}.png`));
+      const expectedWeather = ["cloudy", "overcast"].includes(weather) ? "partly_cloudy" : weather;
+      assert.ok(key.endsWith(`_${expectedWeather}.png`));
+      if (["cloudy", "overcast"].includes(weather)) assert.ok(/_(morning|afternoon|sunset|midnight)_/.test(key));
+      if (["light_rain"].includes(weather)) assert.ok(key.includes("_all_day_"));
+      if (["heavy_rain", "thunder_shower", "thunderstorm", "fog", "haze", "strong_wind"].includes(weather)) {
+        assert.ok(/_(morning|afternoon|sunset|midnight)_/.test(key));
+      }
       return { body: new Uint8Array() };
     };
     t.mock.method(globalThis, "fetch", async () => Response.json({ weather: [{ id, main: "Clouds" }] }));
@@ -260,7 +321,8 @@ test("server weather codes select canonical cloudy, rain and thunder categories"
       "https://example.test/?city=Taipei&weather=sunny&serverWeather=1"),
     { ...testEnv(bucket), OPENWEATHER_API_KEY: "local-test-key" }, executionContext());
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).weather, weather);
+    const expectedWeather = ["cloudy", "overcast"].includes(weather) ? "partly_cloudy" : weather;
+    assert.equal((await response.json()).weather, expectedWeather);
     t.mock.restoreAll();
   }
 });
@@ -279,4 +341,44 @@ test("legacy other-character collections remain readable without falling back fo
     "https://example.test/?city=HsinchuCity&weather=Rainy&period=morning&character=person"),
   testEnv(bucket), executionContext());
   assert.equal(person.status, 304);
+});
+
+test("keyless weather drives lookups and light rain borrows the heavy rain image", async (t) => {
+  const bucket = new MemoryR2();
+  for (const period of ["morning", "afternoon", "sunset", "midnight"]) {
+    for (const weather of ["partly_cloudy", "heavy_rain", "thunder_shower"]) {
+      bucket.objects.set(`wallpaper/knitted/person/none_Yilan_person_${period}_${weather}.png`, { body: new Uint8Array() });
+    }
+  }
+  for (const [code, expected] of [[3, "partly_cloudy"], [61, "heavy_rain"], [82, "heavy_rain"], [95, "thunder_shower"]]) {
+    const requested = [];
+    t.mock.method(globalThis, "fetch", async (api) => {
+      requested.push(new URL(api));
+      return Response.json({ current: { weather_code: code, temperature_2m: 20 } });
+    });
+    const response = await worker.fetch(new Request(
+      "https://example.test/?city=Yilan&weather=Sunny&serverWeather=1&character=person&style=knitted"),
+    testEnv(bucket), executionContext());
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).weather, expected);
+    assert.equal(requested[0].searchParams.get("latitude"), "24.8");
+    t.mock.restoreAll();
+  }
+});
+
+test("weather endpoint reports live weather with rounded coordinates and survives an outage", async (t) => {
+  const request = () => new Request("https://example.test/?lat=22.627312&lon=120.301435&units=metric");
+  let api;
+  t.mock.method(globalThis, "fetch", async (value) => {
+    api = new URL(value);
+    return Response.json({ current: { weather_code: 0, temperature_2m: 28 },
+      daily: { temperature_2m_min: [22.2], temperature_2m_max: [29.5] } });
+  });
+  const live = await (await worker.fetch(request(), testEnv(), executionContext())).json();
+  assert.deepEqual([live.weather, live.temp_min, live.temp_max], ["sunny", 22.2, 29.5]);
+  assert.equal(api.searchParams.get("latitude"), "22.6");
+  assert.equal(api.searchParams.get("longitude"), "120.3");
+  t.mock.restoreAll();
+  t.mock.method(globalThis, "fetch", async () => new Response("busy", { status: 429 }));
+  assert.equal((await (await worker.fetch(request(), testEnv(), executionContext())).json()).weather, "cloudy");
 });
